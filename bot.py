@@ -20,6 +20,78 @@ RADIO_TRACKS = [
 ]
 
 
+class RadioPanelView(discord.ui.LayoutView):
+    def __init__(self, bot_ref: "MusicBot", title: str, status_text: str):
+        super().__init__(timeout=None)
+        self.bot_ref = bot_ref
+
+        container = discord.ui.Container(accent_color=discord.Colour.blurple())
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"## WawiPet Radio (Components V2)\n"
+                f"**Estado:** {status_text}\n"
+                f"**Señal actual:** {title}"
+            )
+        )
+        container.add_item(discord.ui.Separator())
+
+        btn_next = discord.ui.Button(
+            label="Siguiente",
+            style=discord.ButtonStyle.primary,
+            custom_id="wawipet_radio_skip",
+        )
+        btn_toggle = discord.ui.Button(
+            label="Radio On/Off",
+            style=discord.ButtonStyle.secondary,
+            custom_id="wawipet_radio_toggle",
+        )
+        btn_stop = discord.ui.Button(
+            label="Desconectar",
+            style=discord.ButtonStyle.danger,
+            custom_id="wawipet_radio_stop",
+        )
+
+        btn_next.callback = self.on_skip
+        btn_toggle.callback = self.on_toggle
+        btn_stop.callback = self.on_stop
+
+        container.add_item(discord.ui.ActionRow(btn_next, btn_toggle, btn_stop))
+        self.add_item(container)
+
+    async def on_skip(self, interaction: discord.Interaction):
+        player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
+        if not player or not player.playing:
+            await interaction.response.send_message(
+                view=RadioPanelView(self.bot_ref, "Sin pista activa", "En espera"),
+                ephemeral=True,
+            )
+            return
+        await player.skip(force=True)
+        await interaction.response.send_message(
+            view=RadioPanelView(self.bot_ref, "Cambiando pista...", "Activa"),
+            ephemeral=True,
+        )
+
+    async def on_toggle(self, interaction: discord.Interaction):
+        self.bot_ref.radio_enabled = not self.bot_ref.radio_enabled
+        estado = "Activa (24/7)" if self.bot_ref.radio_enabled else "Pausada"
+        await interaction.response.send_message(
+            view=RadioPanelView(self.bot_ref, "Modo radio actualizado", estado),
+            ephemeral=True,
+        )
+
+    async def on_stop(self, interaction: discord.Interaction):
+        self.bot_ref.radio_enabled = False
+        player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
+        if player:
+            player.queue.clear()
+            await player.disconnect()
+        await interaction.response.send_message(
+            view=RadioPanelView(self.bot_ref, "Desconectado", "Apagada"),
+            ephemeral=True,
+        )
+
+
 class MusicBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
@@ -42,7 +114,7 @@ class MusicBot(commands.Bot):
 
     async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload):
         player = payload.player
-        if not player or not bot.radio_enabled:
+        if not player or not self.radio_enabled:
             return
 
         if player.queue:
@@ -59,12 +131,13 @@ class MusicBot(commands.Bot):
 bot = MusicBot()
 
 
-@bot.tree.command(name="radio", description="Inicia la radio continua en tu canal de voz")
+@bot.tree.command(name="radio", description="Inicia la radio con panel Components V2")
 async def radio(interaction: discord.Interaction):
     await interaction.response.defer()
 
     if not interaction.user.voice or not interaction.user.voice.channel:
-        await interaction.followup.send("Entra primero a un canal de voz.")
+        view = RadioPanelView(bot, "Sin canal de voz", "Error")
+        await interaction.followup.send(view=view)
         return
 
     player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
@@ -77,20 +150,24 @@ async def radio(interaction: discord.Interaction):
     query = random.choice(RADIO_TRACKS)
     tracks = await wavelink.Playable.search(query)
     if not tracks:
-        await interaction.followup.send("No se pudo cargar la señal de radio.")
+        view = RadioPanelView(bot, "Sin resultados en Lavalink", "Revisa el nodo")
+        await interaction.followup.send(view=view)
         return
 
-    await player.play(tracks[0])
-    await interaction.followup.send(f"Radio encendida: **{tracks[0].title}**")
+    track = tracks[0]
+    await player.play(track)
+    view = RadioPanelView(bot, track.title, "Transmitiendo")
+    await interaction.followup.send(view=view)
 
 
-@bot.tree.command(name="play", description="Añade una canción o búsqueda a la cola de la radio")
+@bot.tree.command(name="play", description="Reproduce o encola una canción con panel Components V2")
 @app_commands.describe(query="Nombre de la canción o enlace")
 async def play(interaction: discord.Interaction, query: str):
     await interaction.response.defer()
 
     if not interaction.user.voice or not interaction.user.voice.channel:
-        await interaction.followup.send("Entra primero a un canal de voz.")
+        view = RadioPanelView(bot, "Entra a un canal de voz primero", "En espera")
+        await interaction.followup.send(view=view)
         return
 
     player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
@@ -101,41 +178,20 @@ async def play(interaction: discord.Interaction, query: str):
 
     tracks = await wavelink.Playable.search(query)
     if not tracks:
-        await interaction.followup.send("No encontré resultados para esa búsqueda.")
+        view = RadioPanelView(bot, f"Sin resultados para: {query}", "Error")
+        await interaction.followup.send(view=view)
         return
 
     track = tracks[0]
     if player.playing:
         await player.queue.put_wait(track)
-        await interaction.followup.send(f"Añadido a la cola: **{track.title}**")
+        view = RadioPanelView(bot, f"En cola: {track.title}", "Transmitiendo")
     else:
         bot.radio_enabled = True
         await player.play(track)
-        await interaction.followup.send(f"Reproduciendo: **{track.title}**")
+        view = RadioPanelView(bot, track.title, "Transmitiendo")
 
-
-@bot.tree.command(name="skip", description="Salta a la siguiente pista de la radio")
-async def skip(interaction: discord.Interaction):
-    player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
-    if not player or not player.playing:
-        await interaction.response.send_message("No hay nada reproduciéndose.", ephemeral=True)
-        return
-
-    await player.skip(force=True)
-    await interaction.response.send_message("Pasando a la siguiente pista.")
-
-
-@bot.tree.command(name="stop", description="Apaga la radio y desconecta el bot")
-async def stop(interaction: discord.Interaction):
-    bot.radio_enabled = False
-    player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
-    if not player:
-        await interaction.response.send_message("No estoy conectado a un canal de voz.", ephemeral=True)
-        return
-
-    player.queue.clear()
-    await player.disconnect()
-    await interaction.response.send_message("Radio apagada y desconectado.")
+    await interaction.followup.send(view=view)
 
 
 if __name__ == "__main__":
