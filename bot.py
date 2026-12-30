@@ -1,4 +1,5 @@
 import os
+import random
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -14,7 +15,7 @@ LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "")
 # Links directos de radio
 BASE = "http://streaming.exclusive.radio/er"
 RADIOS = {
-    "Anuel AA": f"{BASE}/anuelaa/icecast.audio",
+    "Anuel AA": None,  # sin radio directa: canciones de SoundCloud
     "Karol G": f"{BASE}/karolg/icecast.audio",
     "Bad Bunny": f"{BASE}/badbunny/icecast.audio",
 }
@@ -129,8 +130,17 @@ class OrakRadioBot(commands.Bot):
         await self.tree.sync()
 
     async def play_station(self, player: wavelink.Player) -> bool:
+        url = RADIOS[self.station]
         try:
-            tracks = await wavelink.Playable.search(RADIOS[self.station])
+            if url:
+                tracks = await wavelink.Playable.search(url)
+            else:
+                tracks = await wavelink.Playable.search(
+                    self.station, source=wavelink.TrackSource.SoundCloud
+                )
+                # quita los adelantos de 30 segundos y elige una al azar
+                tracks = [t for t in tracks if t.length > 60_000]
+                random.shuffle(tracks)
         except wavelink.LavalinkLoadException as e:
             print("ERROR DE RADIO:", self.station, e)
             return False
