@@ -212,23 +212,17 @@ async def play(
     async def reply(title: str, status: str):
         await interaction.followup.send(view=OrakRadioPanelView(bot, title, status))
 
-    if not radio and not cancion:
-        return await reply("Elige una radio o escribe una canción", "En espera")
-
     player = await get_player(interaction)
     if not player:
         return await reply("Entra a un canal de voz primero", "En espera")
 
-    if radio:
-        bot.station = radio.value
+    if radio or not cancion:
+        bot.station = radio.value if radio else "Lofi Radio"
         bot.radio_enabled = True
         player.queue.clear()
         if not await bot.play_station(player):
-            return await reply(f"La radio de {radio.value} no cargó", "Error")
-        return await reply(f"Radio {radio.value}", "Transmitiendo")
-
-    if not cancion:
-        return await reply("Elige una radio o escribe una canción", "En espera")
+            return await reply(f"{bot.station} no cargó", "Error")
+        return await reply(f"Radio {bot.station}", "Transmitiendo")
 
     try:
         tracks = await wavelink.Playable.search(cancion)
@@ -245,6 +239,60 @@ async def play(
         return await reply(f"En cola: {track.title}", "Transmitiendo")
     await player.play(track)
     await reply(track.title, "Transmitiendo")
+
+
+@bot.tree.command(name="stop", description="Detiene la música y sale del canal")
+@app_commands.guild_only()
+async def stop(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
+    if not player:
+        return await interaction.followup.send("No estoy en un canal de voz.")
+    bot.radio_enabled = False
+    player.queue.clear()
+    await player.disconnect()
+    await interaction.followup.send("Desconectado.")
+
+
+@bot.tree.command(name="volume", description="Cambia el volumen (0 a 200)")
+@app_commands.guild_only()
+async def volume(
+    interaction: discord.Interaction, nivel: app_commands.Range[int, 0, 200]
+):
+    player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
+    if not player:
+        return await interaction.response.send_message(
+            "No estoy en un canal de voz.", ephemeral=True
+        )
+    await interaction.response.defer()
+    await player.set_volume(nivel)
+    await interaction.followup.send(f"Volumen: {nivel}%")
+
+
+@bot.tree.command(name="nowplaying", description="Muestra lo que está sonando")
+@app_commands.guild_only()
+async def nowplaying(interaction: discord.Interaction):
+    player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
+    if not player or not player.current:
+        return await interaction.response.send_message(
+            "No está sonando nada.", ephemeral=True
+        )
+    track = player.current
+    titulo = f"Radio {bot.station}" if track.is_stream else track.title
+    await interaction.response.send_message(
+        view=OrakRadioPanelView(bot, titulo, "Transmitiendo")
+    )
+
+
+@bot.tree.command(name="help", description="Lista de comandos")
+async def help_command(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        "`/play` pone Lofi Radio (o elige radio o canción)\n"
+        "`/stop` detiene y sale\n"
+        "`/volume` cambia el volumen\n"
+        "`/nowplaying` muestra lo que suena",
+        ephemeral=True,
+    )
 
 
 if __name__ == "__main__":
