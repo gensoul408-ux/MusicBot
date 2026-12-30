@@ -12,11 +12,10 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 LAVALINK_URI = os.getenv("LAVALINK_URI", "http://fi16.bot-hosting.cloud:25357")
 LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "")
 
+# Links directos de radio (no pasan por YouTube)
 RADIO_TRACKS = [
-    "lofi hip hop radio beats to relax study",
-    "synthwave chill radio mix",
-    "acoustic chill instrumental mix",
-    "deep house lounge radio mix",
+    "http://streaming.exclusive.radio/er/badbunny/icecast.audio",  # Bad Bunny
+    # "http://streaming.exclusive.radio/er/chart/icecast.audio",   # Éxitos
 ]
 
 
