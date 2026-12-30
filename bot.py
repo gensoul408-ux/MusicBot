@@ -20,15 +20,15 @@ RADIO_TRACKS = [
 ]
 
 
-class RadioPanelView(discord.ui.LayoutView):
-    def __init__(self, bot_ref: "MusicBot", title: str, status_text: str):
+class OrakRadioPanelView(discord.ui.LayoutView):
+    def __init__(self, bot_ref: "OrakRadioBot", title: str, status_text: str):
         super().__init__(timeout=None)
         self.bot_ref = bot_ref
 
         container = discord.ui.Container(accent_color=discord.Colour.blurple())
         container.add_item(
             discord.ui.TextDisplay(
-                f"## WawiPet Radio (Components V2)\n"
+                f"## Orak Radio\n"
                 f"**Estado:** {status_text}\n"
                 f"**Señal actual:** {title}"
             )
@@ -38,17 +38,17 @@ class RadioPanelView(discord.ui.LayoutView):
         btn_next = discord.ui.Button(
             label="Siguiente",
             style=discord.ButtonStyle.primary,
-            custom_id="wawipet_radio_skip",
+            custom_id="orak_radio_skip",
         )
         btn_toggle = discord.ui.Button(
             label="Radio On/Off",
             style=discord.ButtonStyle.secondary,
-            custom_id="wawipet_radio_toggle",
+            custom_id="orak_radio_toggle",
         )
         btn_stop = discord.ui.Button(
             label="Desconectar",
             style=discord.ButtonStyle.danger,
-            custom_id="wawipet_radio_stop",
+            custom_id="orak_radio_stop",
         )
 
         btn_next.callback = self.on_skip
@@ -62,13 +62,13 @@ class RadioPanelView(discord.ui.LayoutView):
         player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
         if not player or not player.playing:
             await interaction.response.send_message(
-                view=RadioPanelView(self.bot_ref, "Sin pista activa", "En espera"),
+                view=OrakRadioPanelView(self.bot_ref, "Sin pista activa", "En espera"),
                 ephemeral=True,
             )
             return
         await player.skip(force=True)
         await interaction.response.send_message(
-            view=RadioPanelView(self.bot_ref, "Cambiando pista...", "Activa"),
+            view=OrakRadioPanelView(self.bot_ref, "Cambiando pista...", "Activa"),
             ephemeral=True,
         )
 
@@ -76,7 +76,7 @@ class RadioPanelView(discord.ui.LayoutView):
         self.bot_ref.radio_enabled = not self.bot_ref.radio_enabled
         estado = "Activa (24/7)" if self.bot_ref.radio_enabled else "Pausada"
         await interaction.response.send_message(
-            view=RadioPanelView(self.bot_ref, "Modo radio actualizado", estado),
+            view=OrakRadioPanelView(self.bot_ref, "Modo radio actualizado", estado),
             ephemeral=True,
         )
 
@@ -87,12 +87,12 @@ class RadioPanelView(discord.ui.LayoutView):
             player.queue.clear()
             await player.disconnect()
         await interaction.response.send_message(
-            view=RadioPanelView(self.bot_ref, "Desconectado", "Apagada"),
+            view=OrakRadioPanelView(self.bot_ref, "Desconectado", "Apagada"),
             ephemeral=True,
         )
 
 
-class MusicBot(commands.Bot):
+class OrakRadioBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         super().__init__(command_prefix="!", intents=intents)
@@ -128,15 +128,15 @@ class MusicBot(commands.Bot):
             await player.play(tracks[0])
 
 
-bot = MusicBot()
+bot = OrakRadioBot()
 
 
-@bot.tree.command(name="radio", description="Inicia la radio con panel Components V2")
+@bot.tree.command(name="radio", description="Inicia Orak Radio en tu canal de voz")
 async def radio(interaction: discord.Interaction):
     await interaction.response.defer()
 
     if not interaction.user.voice or not interaction.user.voice.channel:
-        view = RadioPanelView(bot, "Sin canal de voz", "Error")
+        view = OrakRadioPanelView(bot, "Sin canal de voz", "Error")
         await interaction.followup.send(view=view)
         return
 
@@ -150,23 +150,23 @@ async def radio(interaction: discord.Interaction):
     query = random.choice(RADIO_TRACKS)
     tracks = await wavelink.Playable.search(query)
     if not tracks:
-        view = RadioPanelView(bot, "Sin resultados en Lavalink", "Revisa el nodo")
+        view = OrakRadioPanelView(bot, "Sin resultados en Lavalink", "Revisa el nodo")
         await interaction.followup.send(view=view)
         return
 
     track = tracks[0]
     await player.play(track)
-    view = RadioPanelView(bot, track.title, "Transmitiendo")
+    view = OrakRadioPanelView(bot, track.title, "Transmitiendo")
     await interaction.followup.send(view=view)
 
 
-@bot.tree.command(name="play", description="Reproduce o encola una canción con panel Components V2")
+@bot.tree.command(name="play", description="Añade una canción o búsqueda a Orak Radio")
 @app_commands.describe(query="Nombre de la canción o enlace")
 async def play(interaction: discord.Interaction, query: str):
     await interaction.response.defer()
 
     if not interaction.user.voice or not interaction.user.voice.channel:
-        view = RadioPanelView(bot, "Entra a un canal de voz primero", "En espera")
+        view = OrakRadioPanelView(bot, "Entra a un canal de voz primero", "En espera")
         await interaction.followup.send(view=view)
         return
 
@@ -178,18 +178,18 @@ async def play(interaction: discord.Interaction, query: str):
 
     tracks = await wavelink.Playable.search(query)
     if not tracks:
-        view = RadioPanelView(bot, f"Sin resultados para: {query}", "Error")
+        view = OrakRadioPanelView(bot, f"Sin resultados para: {query}", "Error")
         await interaction.followup.send(view=view)
         return
 
     track = tracks[0]
     if player.playing:
         await player.queue.put_wait(track)
-        view = RadioPanelView(bot, f"En cola: {track.title}", "Transmitiendo")
+        view = OrakRadioPanelView(bot, f"En cola: {track.title}", "Transmitiendo")
     else:
         bot.radio_enabled = True
         await player.play(track)
-        view = RadioPanelView(bot, track.title, "Transmitiendo")
+        view = OrakRadioPanelView(bot, track.title, "Transmitiendo")
 
     await interaction.followup.send(view=view)
 
