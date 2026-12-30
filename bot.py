@@ -237,7 +237,7 @@ async def play(interaction: discord.Interaction, cancion: str):
             tracks = await wavelink.Playable.search(cancion)
         else:
             tracks = await wavelink.Playable.search(
-                cancion, source=wavelink.TrackSource.SoundCloud
+                cancion, source=wavelink.TrackSource.YouTube
             )
             # quita los adelantos de 30 segundos
             tracks = [t for t in tracks if t.length > 60_000]
