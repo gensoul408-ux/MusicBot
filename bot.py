@@ -195,17 +195,13 @@ async def get_player(interaction: discord.Interaction) -> wavelink.Player | None
     return player
 
 
-@bot.tree.command(name="play", description="Pon una radio o pide una canción")
-@app_commands.describe(radio="Elige una radio", cancion="Nombre de la canción o enlace")
+@bot.tree.command(name="radio", description="Pon una radio en vivo")
+@app_commands.describe(estacion="Elige una radio")
 @app_commands.choices(
-    radio=[app_commands.Choice(name=n, value=n) for n in RADIOS]
+    estacion=[app_commands.Choice(name=n, value=n) for n in RADIOS]
 )
 @app_commands.guild_only()
-async def play(
-    interaction: discord.Interaction,
-    radio: app_commands.Choice[str] | None = None,
-    cancion: str | None = None,
-):
+async def radio(interaction: discord.Interaction, estacion: app_commands.Choice[str]):
     await interaction.response.defer()
 
     async def reply(title: str, status: str):
@@ -215,13 +211,26 @@ async def play(
     if not player:
         return await reply("Entra a un canal de voz primero", "En espera")
 
-    if radio or not cancion:
-        bot.station = radio.value if radio else "Bad Bunny"
-        bot.radio_enabled = True
-        player.queue.clear()
-        if not await bot.play_station(player):
-            return await reply(f"{bot.station} no cargó", "Error")
-        return await reply(f"Radio {bot.station}", "Transmitiendo")
+    bot.station = estacion.value
+    bot.radio_enabled = True
+    player.queue.clear()
+    if not await bot.play_station(player):
+        return await reply(f"{bot.station} no cargó", "Error")
+    await reply(f"Radio {bot.station}", "Transmitiendo")
+
+
+@bot.tree.command(name="play", description="Pide una canción")
+@app_commands.describe(cancion="Nombre y artista, o un enlace")
+@app_commands.guild_only()
+async def play(interaction: discord.Interaction, cancion: str):
+    await interaction.response.defer()
+
+    async def reply(title: str, status: str):
+        await interaction.followup.send(view=OrakRadioPanelView(bot, title, status))
+
+    player = await get_player(interaction)
+    if not player:
+        return await reply("Entra a un canal de voz primero", "En espera")
 
     try:
         if cancion.startswith(("http://", "https://")):
@@ -300,7 +309,8 @@ async def nowplaying(interaction: discord.Interaction):
 @bot.tree.command(name="help", description="Lista de comandos")
 async def help_command(interaction: discord.Interaction):
     await interaction.response.send_message(
-        "`/play` pone Bad Bunny (o elige radio o canción)\n"
+        "`/radio` pone una radio en vivo\n"
+        "`/play` pide una canción\n"
         "`/stop` detiene y sale\n"
         "`/volume` cambia el volumen\n"
         "`/nowplaying` muestra lo que suena",
