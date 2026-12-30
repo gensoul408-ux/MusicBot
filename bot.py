@@ -17,11 +17,6 @@ BASE = "http://streaming.exclusive.radio/er"
 RADIOS = {
     "Karol G": f"{BASE}/karolg/icecast.audio",
     "Bad Bunny": f"{BASE}/badbunny/icecast.audio",
-    "Lofi Radio": "https://live.lofiradio.ru/lofi_mp3_128",
-    # "sc:" = canciones al azar de SoundCloud
-    "Canciones tristes": "sc:reggaeton triste",
-    "Arcangel": "sc:Arcangel",
-    "Emmanuel Cortes": "sc:Emmanuel Cortes",
 }
 
 
@@ -221,7 +216,7 @@ async def play(
         return await reply("Entra a un canal de voz primero", "En espera")
 
     if radio or not cancion:
-        bot.station = radio.value if radio else "Lofi Radio"
+        bot.station = radio.value if radio else "Bad Bunny"
         bot.radio_enabled = True
         player.queue.clear()
         if not await bot.play_station(player):
@@ -305,7 +300,7 @@ async def nowplaying(interaction: discord.Interaction):
 @bot.tree.command(name="help", description="Lista de comandos")
 async def help_command(interaction: discord.Interaction):
     await interaction.response.send_message(
-        "`/play` pone Lofi Radio (o elige radio o canción)\n"
+        "`/play` pone Bad Bunny (o elige radio o canción)\n"
         "`/stop` detiene y sale\n"
         "`/volume` cambia el volumen\n"
         "`/nowplaying` muestra lo que suena",
