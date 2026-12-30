@@ -66,11 +66,11 @@ class OrakRadioPanelView(discord.ui.LayoutView):
                 ephemeral=True,
             )
             return
-        await player.skip(force=True)
         await interaction.response.send_message(
             view=OrakRadioPanelView(self.bot_ref, "Cambiando pista...", "Activa"),
             ephemeral=True,
         )
+        await player.skip(force=True)
 
     async def on_toggle(self, interaction: discord.Interaction):
         self.bot_ref.radio_enabled = not self.bot_ref.radio_enabled
@@ -80,16 +80,21 @@ class OrakRadioPanelView(discord.ui.LayoutView):
             ephemeral=True,
         )
 
+        # Si se activa y no suena nada, arranca una pista
+        player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
+        if self.bot_ref.radio_enabled and player and not player.playing:
+            await self.bot_ref.play_random(player)
+
     async def on_stop(self, interaction: discord.Interaction):
         self.bot_ref.radio_enabled = False
-        player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
-        if player:
-            player.queue.clear()
-            await player.disconnect()
         await interaction.response.send_message(
             view=OrakRadioPanelView(self.bot_ref, "Desconectado", "Apagada"),
             ephemeral=True,
         )
+        player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
+        if player:
+            player.queue.clear()
+            await player.disconnect()
 
 
 class OrakRadioBot(commands.Bot):
@@ -109,74 +114,99 @@ class OrakRadioBot(commands.Bot):
         await wavelink.Pool.connect(client=self, nodes=nodes)
         await self.tree.sync()
 
+    async def play_random(self, player: wavelink.Player) -> wavelink.Playable | None:
+        try:
+            tracks = await wavelink.Playable.search(random.choice(RADIO_TRACKS))
+        except wavelink.LavalinkLoadException as e:
+            print("ERROR DE BÚSQUEDA:", e)
+            return None
+        if not tracks:
+            return None
+        track = tracks[0]
+        await player.play(track)
+        return track
+
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload):
         print(f"Lavalink conectado: {payload.node.identifier}")
 
     async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload):
         player = payload.player
-        if not player or not self.radio_enabled:
+        # "replaced": ya hay otra pista sonando
+        # "loadFailed": evita un bucle infinito de errores
+        if not player or payload.reason in ("replaced", "loadFailed"):
             return
 
         if player.queue:
-            next_track = player.queue.get()
-            await player.play(next_track)
-            return
+            await player.play(player.queue.get())
+        elif self.radio_enabled:
+            await self.play_random(player)
 
-        query = random.choice(RADIO_TRACKS)
-        tracks = await wavelink.Playable.search(query)
-        if tracks:
-            await player.play(tracks[0])
+    async def on_wavelink_track_exception(
+        self, payload: wavelink.TrackExceptionEventPayload
+    ):
+        print("ERROR DE PISTA:", payload.exception)
+
+    async def on_wavelink_websocket_closed(
+        self, payload: wavelink.WebsocketClosedEventPayload
+    ):
+        print("VOZ CERRADA:", payload.code, payload.reason)
 
 
 bot = OrakRadioBot()
 
 
+async def get_player(interaction: discord.Interaction) -> wavelink.Player | None:
+    """Conecta o mueve el bot al canal del usuario."""
+    if not interaction.user.voice or not interaction.user.voice.channel:
+        return None
+
+    channel = interaction.user.voice.channel
+    player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
+    if not player:
+        player = await channel.connect(cls=wavelink.Player, self_deaf=True)
+    elif player.channel != channel:
+        await player.move_to(channel)
+    return player
+
+
 @bot.tree.command(name="radio", description="Inicia Orak Radio en tu canal de voz")
+@app_commands.guild_only()
 async def radio(interaction: discord.Interaction):
     await interaction.response.defer()
 
-    if not interaction.user.voice or not interaction.user.voice.channel:
+    player = await get_player(interaction)
+    if not player:
         view = OrakRadioPanelView(bot, "Sin canal de voz", "Error")
         await interaction.followup.send(view=view)
         return
 
-    player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
-    if not player:
-        player = await interaction.user.voice.channel.connect(cls=wavelink.Player)
-    elif player.channel != interaction.user.voice.channel:
-        await player.move_to(interaction.user.voice.channel)
-
     bot.radio_enabled = True
-    query = random.choice(RADIO_TRACKS)
-    tracks = await wavelink.Playable.search(query)
-    if not tracks:
+    track = await bot.play_random(player)
+    if not track:
         view = OrakRadioPanelView(bot, "Sin resultados en Lavalink", "Revisa el nodo")
-        await interaction.followup.send(view=view)
-        return
-
-    track = tracks[0]
-    await player.play(track)
-    view = OrakRadioPanelView(bot, track.title, "Transmitiendo")
+    else:
+        view = OrakRadioPanelView(bot, track.title, "Transmitiendo")
     await interaction.followup.send(view=view)
 
 
 @bot.tree.command(name="play", description="Añade una canción o búsqueda a Orak Radio")
 @app_commands.describe(query="Nombre de la canción o enlace")
+@app_commands.guild_only()
 async def play(interaction: discord.Interaction, query: str):
     await interaction.response.defer()
 
-    if not interaction.user.voice or not interaction.user.voice.channel:
+    player = await get_player(interaction)
+    if not player:
         view = OrakRadioPanelView(bot, "Entra a un canal de voz primero", "En espera")
         await interaction.followup.send(view=view)
         return
 
-    player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore
-    if not player:
-        player = await interaction.user.voice.channel.connect(cls=wavelink.Player)
-    elif player.channel != interaction.user.voice.channel:
-        await player.move_to(interaction.user.voice.channel)
+    try:
+        tracks = await wavelink.Playable.search(query)
+    except wavelink.LavalinkLoadException as e:
+        print("ERROR DE BÚSQUEDA:", e)
+        tracks = []
 
-    tracks = await wavelink.Playable.search(query)
     if not tracks:
         view = OrakRadioPanelView(bot, f"Sin resultados para: {query}", "Error")
         await interaction.followup.send(view=view)
