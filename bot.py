@@ -14,9 +14,13 @@ LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "")
 # Links directos de radio
 BASE = "http://streaming.exclusive.radio/er"
 RADIOS = {
-    "Daddy Yankee": f"{BASE}/daddyyankee/icecast.audio",
     "Karol G": f"{BASE}/karolg/icecast.audio",
     "Bad Bunny": f"{BASE}/badbunny/icecast.audio",
+    "Lofi Cafe": "https://radio.loficafe.net/listen/chilling/radio.mp3",
+    "Lofi Radio": "https://live.lofiradio.ru/lofi_mp3_128",
+    "Lofi Hip Hop": "https://ice1.somafm.com/fluid-128-mp3",
+    "Chill": "https://ice1.somafm.com/groovesalad-128-mp3",
+    "Electronica": "https://ice1.somafm.com/beatblender-128-mp3",
 }
 
 
