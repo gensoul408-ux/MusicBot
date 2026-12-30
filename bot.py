@@ -1,4 +1,5 @@
 import os
+import random
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -16,11 +17,11 @@ BASE = "http://streaming.exclusive.radio/er"
 RADIOS = {
     "Karol G": f"{BASE}/karolg/icecast.audio",
     "Bad Bunny": f"{BASE}/badbunny/icecast.audio",
-    "Lofi Cafe": "https://radio.loficafe.net/listen/chilling/radio.mp3",
     "Lofi Radio": "https://live.lofiradio.ru/lofi_mp3_128",
-    "Lofi Hip Hop": "https://ice1.somafm.com/fluid-128-mp3",
-    "Chill": "https://ice1.somafm.com/groovesalad-128-mp3",
-    "Electronica": "https://ice1.somafm.com/beatblender-128-mp3",
+    # "sc:" = canciones al azar de SoundCloud
+    "Canciones tristes": "sc:reggaeton triste",
+    "Arcangel": "sc:Arcangel",
+    "Emmanuel Cortes": "sc:Emmanuel Cortes",
 }
 
 
@@ -133,8 +134,17 @@ class OrakRadioBot(commands.Bot):
         await self.tree.sync()
 
     async def play_station(self, player: wavelink.Player) -> bool:
+        url = RADIOS[self.station]
         try:
-            tracks = await wavelink.Playable.search(RADIOS[self.station])
+            if url.startswith("sc:"):
+                tracks = await wavelink.Playable.search(
+                    url[3:], source=wavelink.TrackSource.SoundCloud
+                )
+                # quita los adelantos de 30 segundos y elige una al azar
+                tracks = [t for t in tracks if t.length > 60_000]
+                random.shuffle(tracks)
+            else:
+                tracks = await wavelink.Playable.search(url)
         except wavelink.LavalinkLoadException as e:
             print("ERROR DE RADIO:", self.station, e)
             return False
