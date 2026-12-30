@@ -72,7 +72,7 @@ class OrakRadioPanelView(discord.ui.LayoutView):
             )
             return
         await interaction.response.defer(ephemeral=True)
-        if player.current and player.current.is_stream and not player.queue:
+        if self.bot_ref.modo_radio and not player.queue:
             names = list(RADIOS)
             i = names.index(self.bot_ref.station)
             self.bot_ref.station = names[(i + 1) % len(names)]
@@ -100,7 +100,7 @@ class OrakRadioPanelView(discord.ui.LayoutView):
             return
         if self.bot_ref.radio_enabled and not player.playing:
             await self.bot_ref.play_station(player)
-        elif not self.bot_ref.radio_enabled and player.current and player.current.is_stream:
+        elif not self.bot_ref.radio_enabled and self.bot_ref.modo_radio:
             await player.skip(force=True)
 
     async def on_stop(self, interaction: discord.Interaction):
@@ -121,6 +121,7 @@ class OrakRadioBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
         self.radio_enabled = False
         self.station = "Bad Bunny"
+        self.modo_radio = True
 
     async def setup_hook(self):
         nodes = [
@@ -150,6 +151,7 @@ class OrakRadioBot(commands.Bot):
             return False
         if not tracks:
             return False
+        self.modo_radio = True
         await player.play(tracks[0])
         return True
 
@@ -159,8 +161,10 @@ class OrakRadioBot(commands.Bot):
     async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload):
         player = payload.player
         # "replaced": ya hay otra pista sonando
-        # "loadFailed": evita un bucle infinito de errores
-        if not player or payload.reason in ("replaced", "loadFailed"):
+        # "loadFailed" de una radio: evita un bucle infinito de errores
+        if not player or payload.reason == "replaced" or (
+            payload.reason == "loadFailed" and self.modo_radio
+        ):
             return
 
         if player.queue:
@@ -225,7 +229,14 @@ async def play(
         return await reply(f"Radio {bot.station}", "Transmitiendo")
 
     try:
-        tracks = await wavelink.Playable.search(cancion)
+        if cancion.startswith(("http://", "https://")):
+            tracks = await wavelink.Playable.search(cancion)
+        else:
+            tracks = await wavelink.Playable.search(
+                cancion, source=wavelink.TrackSource.SoundCloud
+            )
+            # quita los adelantos de 30 segundos
+            tracks = [t for t in tracks if t.length > 60_000]
     except wavelink.LavalinkLoadException as e:
         print("ERROR DE BÚSQUEDA:", e)
         tracks = []
@@ -233,10 +244,12 @@ async def play(
         return await reply(f"Sin resultados para: {cancion}", "Error")
 
     track = tracks[0]
-    # Una radio nunca termina, así que la canción la reemplaza
-    if player.playing and player.current and not player.current.is_stream:
+    # Si suena una radio se reemplaza; si suena un pedido, va a la cola
+    if player.playing and not bot.modo_radio:
         await player.queue.put_wait(track)
         return await reply(f"En cola: {track.title}", "Transmitiendo")
+
+    bot.modo_radio = False
     await player.play(track)
     await reply(track.title, "Transmitiendo")
 
@@ -278,7 +291,12 @@ async def nowplaying(interaction: discord.Interaction):
             "No está sonando nada.", ephemeral=True
         )
     track = player.current
-    titulo = f"Radio {bot.station}" if track.is_stream else track.title
+    if not bot.modo_radio:
+        titulo = track.title
+    elif track.is_stream:
+        titulo = f"Radio {bot.station}"
+    else:
+        titulo = f"Radio {bot.station}: {track.title}"
     await interaction.response.send_message(
         view=OrakRadioPanelView(bot, titulo, "Transmitiendo")
     )
