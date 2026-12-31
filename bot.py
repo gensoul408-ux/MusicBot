@@ -195,13 +195,9 @@ async def get_player(interaction: discord.Interaction) -> wavelink.Player | None
     return player
 
 
-@bot.tree.command(name="radio", description="Pon una radio en vivo")
-@app_commands.describe(estacion="Elige una radio")
-@app_commands.choices(
-    estacion=[app_commands.Choice(name=n, value=n) for n in RADIOS]
-)
+@bot.tree.command(name="play", description="Pone una radio al azar")
 @app_commands.guild_only()
-async def radio(interaction: discord.Interaction, estacion: app_commands.Choice[str]):
+async def play(interaction: discord.Interaction):
     await interaction.response.defer()
 
     async def reply(title: str, status: str):
@@ -211,51 +207,12 @@ async def radio(interaction: discord.Interaction, estacion: app_commands.Choice[
     if not player:
         return await reply("Entra a un canal de voz primero", "En espera")
 
-    bot.station = estacion.value
+    bot.station = random.choice(list(RADIOS))
     bot.radio_enabled = True
     player.queue.clear()
     if not await bot.play_station(player):
         return await reply(f"{bot.station} no cargó", "Error")
     await reply(f"Radio {bot.station}", "Transmitiendo")
-
-
-@bot.tree.command(name="play", description="Pide una canción")
-@app_commands.describe(cancion="Nombre y artista, o un enlace")
-@app_commands.guild_only()
-async def play(interaction: discord.Interaction, cancion: str):
-    await interaction.response.defer()
-
-    async def reply(title: str, status: str):
-        await interaction.followup.send(view=OrakRadioPanelView(bot, title, status))
-
-    player = await get_player(interaction)
-    if not player:
-        return await reply("Entra a un canal de voz primero", "En espera")
-
-    try:
-        if cancion.startswith(("http://", "https://")):
-            tracks = await wavelink.Playable.search(cancion)
-        else:
-            tracks = await wavelink.Playable.search(
-                cancion, source=wavelink.TrackSource.YouTube
-            )
-            # quita los adelantos de 30 segundos
-            tracks = [t for t in tracks if t.length > 60_000]
-    except wavelink.LavalinkLoadException as e:
-        print("ERROR DE BÚSQUEDA:", e)
-        tracks = []
-    if not tracks:
-        return await reply(f"Sin resultados para: {cancion}", "Error")
-
-    track = tracks[0]
-    # Si suena una radio se reemplaza; si suena un pedido, va a la cola
-    if player.playing and not bot.modo_radio:
-        await player.queue.put_wait(track)
-        return await reply(f"En cola: {track.title}", "Transmitiendo")
-
-    bot.modo_radio = False
-    await player.play(track)
-    await reply(track.title, "Transmitiendo")
 
 
 @bot.tree.command(name="stop", description="Detiene la música y sale del canal")
@@ -309,8 +266,7 @@ async def nowplaying(interaction: discord.Interaction):
 @bot.tree.command(name="help", description="Lista de comandos")
 async def help_command(interaction: discord.Interaction):
     await interaction.response.send_message(
-        "`/radio` pone una radio en vivo\n"
-        "`/play` pide una canción\n"
+        "`/play` pone una radio al azar\n"
         "`/stop` detiene y sale\n"
         "`/volume` cambia el volumen\n"
         "`/nowplaying` muestra lo que suena",
