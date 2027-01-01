@@ -130,7 +130,7 @@ class Panel(discord.ui.LayoutView):
         super().__init__(timeout=None)
         where = f"Conectado a {channel.mention}" if channel else "Sin conexión"
 
-        box = discord.ui.Container(accent_color=discord.Colour.blurple())
+        box = discord.ui.Container(accent_color=discord.Colour(0xB263F2))
         box.add_item(discord.ui.TextDisplay(f"## Orak Radio\n{where}"))
         box.add_item(discord.ui.Separator())
         box.add_item(discord.ui.TextDisplay(f"**En vivo:** {station}"))
