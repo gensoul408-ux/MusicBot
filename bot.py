@@ -6,6 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
+from pymongo import AsyncMongoClient
 import wavelink
 
 load_dotenv()
@@ -13,6 +14,8 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 LAVALINK_URI = os.getenv("LAVALINK_URI", "http://lavalink.railway.internal:2333")
 LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "")
+MONGO_URI = os.getenv("MONGO_URI", "")
+COLOR = discord.Colour(0xB263F2)
 
 # Links directos de radio
 BASE = "http://streaming.exclusive.radio/er"
@@ -43,6 +46,48 @@ async def play_station(player: wavelink.Player, name: str) -> bool:
     return True
 
 
+async def save(guild_id: int, **data):
+    """Guarda datos del servidor. Si la base falla, el bot sigue funcionando."""
+    if bot.db is None:
+        return
+    try:
+        await bot.db.update_one({"_id": guild_id}, {"$set": data}, upsert=True)
+    except Exception as e:
+        print("ERROR DE BASE DE DATOS:", type(e).__name__)
+
+
+async def load(guild_id: int) -> dict:
+    if bot.db is None:
+        return {}
+    try:
+        return await bot.db.find_one({"_id": guild_id}) or {}
+    except Exception as e:
+        print("ERROR DE BASE DE DATOS:", type(e).__name__)
+        return {}
+
+
+def notice(text: str) -> discord.ui.LayoutView:
+    view = discord.ui.LayoutView()
+    view.add_item(
+        discord.ui.Container(discord.ui.TextDisplay(text), accent_color=COLOR)
+    )
+    return view
+
+
+async def leave(guild: discord.Guild) -> str:
+    """Desconecta y devuelve el aviso."""
+    player: wavelink.Player | None = guild.voice_client  # type: ignore[assignment]
+    if not player or not player.channel:
+        cancel_timer(guild.id)
+        await save(guild.id, active=False)
+        return "No estaba conectado a ningún canal de voz."
+    channel = player.channel
+    cancel_timer(guild.id)
+    await save(guild.id, active=False)
+    await player.disconnect()
+    return f"Me desconecté correctamente de {channel.mention}."
+
+
 def cancel_timer(guild_id: int):
     task = bot.timers.pop(guild_id, None)
     if task:
@@ -53,7 +98,7 @@ async def sleep_then_leave(guild: discord.Guild, minutes: int):
     await asyncio.sleep(minutes * 60)
     bot.timers.pop(guild.id, None)
     if guild.voice_client:
-        await guild.voice_client.disconnect(force=False)
+        await leave(guild)
 
 
 async def control_player(interaction: discord.Interaction) -> wavelink.Player | None:
@@ -61,8 +106,7 @@ async def control_player(interaction: discord.Interaction) -> wavelink.Player | 
     if not interaction.guild:
         return None
     player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore[assignment]
-    user_channel = getattr(interaction.user, "voice", None)
-    user_channel = getattr(user_channel, "channel", None)
+    user_channel = getattr(getattr(interaction.user, "voice", None), "channel", None)
     if not player:
         text = "No estoy conectado. Usa /play."
     elif not user_channel or user_channel != player.channel:
@@ -83,7 +127,7 @@ class StationSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         player = await control_player(interaction)
-        if not player:
+        if not player or interaction.guild_id is None:
             return
         await interaction.response.defer()
         name = self.values[0]
@@ -92,6 +136,7 @@ class StationSelect(discord.ui.Select):
                 f"La radio de {name} no cargó.", ephemeral=True
             )
             return
+        await save(interaction.guild_id, station=name)
         await interaction.edit_original_response(view=Panel(name, player.channel))
 
 
@@ -130,7 +175,7 @@ class Panel(discord.ui.LayoutView):
         super().__init__(timeout=None)
         where = f"Conectado a {channel.mention}" if channel else "Sin conexión"
 
-        box = discord.ui.Container(accent_color=discord.Colour(0xB263F2))
+        box = discord.ui.Container(accent_color=COLOR)
         box.add_item(discord.ui.TextDisplay(f"## Orak Radio\n{where}"))
         box.add_item(discord.ui.Separator())
         box.add_item(discord.ui.TextDisplay(f"**En vivo:** {station}"))
@@ -156,11 +201,10 @@ class Panel(discord.ui.LayoutView):
 
     async def on_stop(self, interaction: discord.Interaction):
         player = await control_player(interaction)
-        if not player or interaction.guild_id is None:
+        if not player or not interaction.guild:
             return
-        cancel_timer(interaction.guild_id)
-        await interaction.response.send_message("Desconectado.", ephemeral=True)
-        await player.disconnect()
+        await interaction.response.defer()
+        await interaction.followup.send(view=notice(await leave(interaction.guild)))
 
 
 class OrakRadioBot(commands.Bot):
@@ -170,6 +214,11 @@ class OrakRadioBot(commands.Bot):
             intents=discord.Intents.default(),
         )
         self.timers: dict[int, asyncio.Task] = {}
+        self.restored = False
+        self.db = None
+        if MONGO_URI:
+            mongo = AsyncMongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
+            self.db = mongo["orak_radio"]["servidores"]
 
     async def setup_hook(self):
         node = wavelink.Node(uri=LAVALINK_URI, password=LAVALINK_PASSWORD)
@@ -179,6 +228,40 @@ class OrakRadioBot(commands.Bot):
 
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload):
         print(f"Lavalink conectado: {payload.node.identifier}")
+        if not self.restored:
+            self.restored = True
+            self.restore_task = asyncio.create_task(self.restore())
+
+    async def restore(self):
+        """Tras un reinicio, vuelve a los canales donde estaba sonando."""
+        await self.wait_until_ready()
+        if self.db is None:
+            return
+        try:
+            saved = await self.db.find({"active": True}).to_list()
+        except Exception as e:
+            print("ERROR DE BASE DE DATOS:", type(e).__name__)
+            return
+        for data in saved:
+            channel = self.get_channel(data.get("channel_id", 0))
+            guild = getattr(channel, "guild", None)
+            if not channel or not guild or guild.voice_client:
+                continue
+            try:
+                player = await channel.connect(cls=wavelink.Player, self_deaf=True)  # type: ignore[union-attr]
+                name = data.get("station")
+                await play_station(player, name if name in RADIOS else "Bad Bunny")
+            except Exception as e:
+                print("NO SE PUDO VOLVER AL CANAL:", e)
+
+    async def on_voice_state_update(self, member, before, after):
+        # Si mueven o expulsan al bot, se actualiza lo guardado
+        if not self.user or member.id != self.user.id or before.channel == after.channel:
+            return
+        if after.channel:
+            await save(member.guild.id, channel_id=after.channel.id)
+        else:
+            await save(member.guild.id, active=False)
 
     async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload):
         player = payload.player
@@ -207,10 +290,9 @@ bot = OrakRadioBot()
 @bot.tree.command(name="play", description="Conecta Orak Radio a tu canal de voz")
 @app_commands.guild_only()
 async def play(interaction: discord.Interaction):
-    if not interaction.guild:
+    if not interaction.guild or interaction.guild_id is None:
         return
-    user_channel = getattr(interaction.user, "voice", None)
-    user_channel = getattr(user_channel, "channel", None)
+    user_channel = getattr(getattr(interaction.user, "voice", None), "channel", None)
     if not user_channel:
         await interaction.response.send_message(
             "Entra a un canal de voz primero.", ephemeral=True
@@ -224,11 +306,28 @@ async def play(interaction: discord.Interaction):
     elif player.channel != user_channel:
         await player.move_to(user_channel)
 
-    name = getattr(player, "station", None) or random.choice(list(RADIOS))
+    name = getattr(player, "station", None) or (
+        await load(interaction.guild_id)
+    ).get("station")
+    if name not in RADIOS:
+        name = random.choice(list(RADIOS))
     if not await play_station(player, name):
         await interaction.followup.send(f"La radio de {name} no cargó.")
         return
+    await save(
+        interaction.guild_id, station=name, channel_id=user_channel.id, active=True
+    )
     await interaction.followup.send(view=Panel(name, user_channel))
+
+
+@bot.tree.command(name="stop", description="Desconecta Orak Radio")
+@app_commands.guild_only()
+async def stop(interaction: discord.Interaction):
+    player = await control_player(interaction)
+    if not player or not interaction.guild:
+        return
+    await interaction.response.defer()
+    await interaction.followup.send(view=notice(await leave(interaction.guild)))
 
 
 if __name__ == "__main__":
