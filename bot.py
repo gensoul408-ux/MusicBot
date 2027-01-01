@@ -201,7 +201,7 @@ class Panel(discord.ui.LayoutView):
         where = f"Conectado a {channel.mention}" if channel else "Sin conexión"
 
         box = discord.ui.Container(accent_color=COLOR)
-        box.add_item(discord.ui.TextDisplay(f"## Orak Radio\n{where}"))
+        box.add_item(discord.ui.TextDisplay(f"## Kyzu Radio\n{where}"))
         box.add_item(discord.ui.Separator())
         box.add_item(discord.ui.TextDisplay(f"**En vivo:** {station}"))
         box.add_item(discord.ui.ActionRow(StationSelect(names)))
@@ -452,6 +452,7 @@ class OrakRadioBot(commands.Bot):
         )
         self.timers: dict[int, asyncio.Task] = {}
         self.restored = False
+        self.command_ids: dict[str, int] = {}
         self.db = None
         if MONGO_URI:
             mongo = AsyncMongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
@@ -461,7 +462,8 @@ class OrakRadioBot(commands.Bot):
         node = wavelink.Node(uri=LAVALINK_URI, password=LAVALINK_PASSWORD)
         await wavelink.Pool.connect(client=self, nodes=[node])
         self.add_view(Panel())  # los paneles viejos siguen funcionando
-        await self.tree.sync()  # borra los comandos que ya no existen
+        synced = await self.tree.sync()  # borra los comandos que ya no existen
+        self.command_ids = {c.name: c.id for c in synced}
 
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload):
         print(f"Lavalink conectado: {payload.node.identifier}")
@@ -523,7 +525,7 @@ class OrakRadioBot(commands.Bot):
 bot = OrakRadioBot()
 
 
-@bot.tree.command(name="play", description="Conecta Orak Radio a tu canal de voz")
+@bot.tree.command(name="play", description="Conecta Kyzu Radio a tu canal de voz")
 @app_commands.guild_only()
 async def play(interaction: discord.Interaction):
     if not interaction.user.voice or not interaction.user.voice.channel:
@@ -550,7 +552,7 @@ async def play(interaction: discord.Interaction):
     await interaction.followup.send(view=Panel(name, channel, await all_stations(interaction.guild_id)))
 
 
-@bot.tree.command(name="stop", description="Desconecta Orak Radio")
+@bot.tree.command(name="stop", description="Desconecta Kyzu Radio")
 @app_commands.guild_only()
 async def stop(interaction: discord.Interaction):
     player = await control_player(interaction)
@@ -601,6 +603,20 @@ async def volumen(
     await player.set_volume(nivel)
     await save(interaction.guild_id, volume=nivel)
     await interaction.followup.send(view=notice(f"Volumen ajustado a {nivel}%."))
+
+
+@bot.tree.command(name="help", description="Lista de comandos de Kyzu Radio")
+async def help_command(interaction: discord.Interaction):
+    embed = discord.Embed(title="Kyzu Radio", description="Comandos", colour=COLOR)
+    for command in bot.tree.get_commands():
+        command_id = bot.command_ids.get(command.name)
+        mention = f"</{command.name}:{command_id}>" if command_id else f"/{command.name}"
+        embed.add_field(
+            name=command.description,
+            value=f"{mention}\nID: `{command_id or '-'}`",
+            inline=False,
+        )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 if __name__ == "__main__":
