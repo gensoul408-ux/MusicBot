@@ -605,6 +605,25 @@ async def volumen(
     await interaction.followup.send(view=notice(f"Volumen ajustado a {nivel}%."))
 
 
+@bot.tree.command(name="sleeping", description="Establece un temporizador de sueño")
+@app_commands.describe(minutos="Minutos antes de desconectar (0 para cancelar)")
+@app_commands.guild_only()
+async def sleeping(
+    interaction: discord.Interaction, minutos: app_commands.Range[int, 0, 480]
+):
+    if not await control_player(interaction):
+        return
+    cancel_timer(interaction.guild_id)
+    if minutos:
+        bot.timers[interaction.guild_id] = asyncio.create_task(
+            sleep_then_leave(interaction.guild, minutos)
+        )
+        text = f"Me desconectaré en {minutos} minutos."
+    else:
+        text = "Temporizador cancelado."
+    await interaction.response.send_message(view=notice(text), ephemeral=True)
+
+
 @bot.tree.command(name="help", description="Lista de comandos de Kyzu Radio")
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(title="Kyzu Radio", description="Comandos", colour=COLOR)
