@@ -3,3 +3,5 @@ wavelink
 python-dotenv
 
 pymongo>=4.13
+
+pillow>=10.1

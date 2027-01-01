@@ -1,4 +1,5 @@
 import asyncio
+import io
 import ipaddress
 import os
 import random
@@ -8,8 +9,9 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 from pymongo import AsyncMongoClient
 import wavelink
 
@@ -444,6 +446,45 @@ class StationView(discord.ui.LayoutView):
         await interaction.response.send_message(view=view, ephemeral=True)
 
 
+XP_PER_LEVEL = 100  # 1 XP por minuto escuchando
+ACCENT = (178, 99, 242)
+
+
+def draw_card(avatar_bytes: bytes, name: str, minutes: int) -> io.BytesIO:
+    level, xp = divmod(minutes, XP_PER_LEVEL)
+    avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGB")
+
+    card = ImageOps.fit(avatar, (900, 280)).filter(ImageFilter.GaussianBlur(28))
+    card = card.convert("RGBA")
+    card.alpha_composite(Image.new("RGBA", card.size, (10, 8, 18, 170)))
+    draw = ImageDraw.Draw(card)
+
+    mask = Image.new("L", (200, 200), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, 199, 199), fill=255)
+    draw.ellipse((34, 34, 246, 246), fill=ACCENT)
+    card.paste(ImageOps.fit(avatar, (200, 200)), (40, 40), mask)
+
+    big = ImageFont.load_default(size=40)
+    small = ImageFont.load_default(size=28)
+    white = (255, 255, 255)
+    hours = f"{minutes / 60:.1f}"
+    draw.text((860, 60), f"HORAS {hours}   NIVEL {level}", font=small, fill=white, anchor="rm")
+    while draw.textlength(name, font=big) > 420 and len(name) > 1:
+        name = name[:-1]
+    draw.text((280, 160), name, font=big, fill=white, anchor="lm")
+    draw.text((860, 162), f"{xp} / {XP_PER_LEVEL}", font=small, fill=white, anchor="rm")
+
+    draw.rounded_rectangle((280, 195, 860, 235), radius=20, fill=(60, 55, 75))
+    if xp:
+        width = max(40, int(580 * xp / XP_PER_LEVEL))
+        draw.rounded_rectangle((280, 195, 280 + width, 235), radius=20, fill=ACCENT)
+
+    output = io.BytesIO()
+    card.save(output, "PNG")
+    output.seek(0)
+    return output
+
+
 class OrakRadioBot(commands.Bot):
     def __init__(self):
         super().__init__(
@@ -462,6 +503,8 @@ class OrakRadioBot(commands.Bot):
         node = wavelink.Node(uri=LAVALINK_URI, password=LAVALINK_PASSWORD)
         await wavelink.Pool.connect(client=self, nodes=[node])
         self.add_view(Panel())  # los paneles viejos siguen funcionando
+        if self.db is not None:
+            self.count_listening.start()
         synced = await self.tree.sync()  # borra los comandos que ya no existen
         self.command_ids = {c.name: c.id for c in synced}
 
@@ -470,6 +513,29 @@ class OrakRadioBot(commands.Bot):
         if not self.restored:
             self.restored = True
             self.restore_task = asyncio.create_task(self.restore())
+
+    @tasks.loop(minutes=1)
+    async def count_listening(self):
+        """Suma 1 minuto a quien esté escuchando con el bot."""
+        profiles = self.db.database["perfiles"]
+        for player in list(self.voice_clients):
+            if not getattr(player, "station", None) or not player.playing:
+                continue
+            for member in player.channel.members:
+                voice = member.voice
+                if member.bot or not voice or voice.self_deaf or voice.deaf:
+                    continue
+                try:
+                    await profiles.update_one(
+                        {"_id": member.id}, {"$inc": {"minutos": 1}}, upsert=True
+                    )
+                except Exception as e:
+                    print("ERROR DE BASE DE DATOS:", type(e).__name__)
+                    return
+
+    @count_listening.before_loop
+    async def before_count(self):
+        await self.wait_until_ready()
 
     async def restore(self):
         """Tras un reinicio, vuelve a los canales donde estaba sonando."""
@@ -622,6 +688,30 @@ async def sleeping(
     else:
         text = "Temporizador cancelado."
     await interaction.response.send_message(view=notice(text), ephemeral=True)
+
+
+@bot.tree.command(name="profile", description="Muestra tu perfil de oyente")
+@app_commands.describe(usuario="Ver el perfil de otra persona")
+@app_commands.guild_only()
+async def profile(
+    interaction: discord.Interaction, usuario: discord.Member | None = None
+):
+    if bot.db is None:
+        return await interaction.response.send_message(
+            "La base de datos no está configurada.", ephemeral=True
+        )
+    await interaction.response.defer()
+    user = usuario or interaction.user
+    try:
+        data = await bot.db.database["perfiles"].find_one({"_id": user.id}) or {}
+    except Exception as e:
+        print("ERROR DE BASE DE DATOS:", type(e).__name__)
+        return await interaction.followup.send("No pude leer el perfil.")
+    avatar = await user.display_avatar.replace(size=256, static_format="png").read()
+    image = await asyncio.to_thread(
+        draw_card, avatar, user.display_name, data.get("minutos", 0)
+    )
+    await interaction.followup.send(file=discord.File(image, "perfil.png"))
 
 
 @bot.tree.command(name="help", description="Lista de comandos de Kyzu Radio")
