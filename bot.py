@@ -15,6 +15,13 @@ LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "")
 # Links directos de radio
 BASE = "http://streaming.exclusive.radio/er"
 RADIOS = {
+    "Shakira": f"{BASE}/shakira/icecast.audio",
+    "The Weeknd": f"{BASE}/theweeknd/icecast.audio",
+    "Drake": f"{BASE}/drake/icecast.audio",
+    "Travis Scott": f"{BASE}/travisscott/icecast.audio",
+    "Rihanna": f"{BASE}/rihanna/icecast.audio",
+    "Taylor Swift": f"{BASE}/taylorswift/icecast.audio",
+    "Billie Eilish": f"{BASE}/billyeilish/icecast.audio",
     "Karol G": f"{BASE}/karolg/icecast.audio",
     "Bad Bunny": f"{BASE}/badbunny/icecast.audio",
 }
