@@ -1,4 +1,5 @@
 import asyncio
+import datetime as dt
 import io
 import ipaddress
 import os
@@ -12,7 +13,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
-from pymongo import AsyncMongoClient
+from pymongo import AsyncMongoClient, ReturnDocument
 import wavelink
 
 load_dotenv()
@@ -61,8 +62,9 @@ async def is_public_url(url: str) -> bool:
 
 async def play_station(player: wavelink.Player, name: str) -> bool:
     """Pone una radio. Cada servidor guarda la suya en su reproductor."""
+    guild_id = player.guild.id if player.guild else None
     try:
-        data = await load(player.guild.id)
+        data = await load(guild_id) if guild_id is not None else {}
         url = {**data.get("custom", {}), **RADIOS}.get(name)
         if not url:
             return False
@@ -73,7 +75,7 @@ async def play_station(player: wavelink.Player, name: str) -> bool:
     except (wavelink.LavalinkLoadException, wavelink.LavalinkException) as e:
         print("ERROR DE RADIO:", name, e)
         return False
-    player.station = name
+    player.station = name  # type: ignore[attr-defined]
     return True
 
 
@@ -107,7 +109,11 @@ def notice(text: str) -> discord.ui.LayoutView:
 
 async def leave(guild: discord.Guild) -> str:
     """Desconecta y devuelve el aviso."""
-    player = guild.voice_client
+    player: wavelink.Player | None = guild.voice_client  # type: ignore[assignment]
+    if not player or not player.channel:
+        cancel_timer(guild.id)
+        await save(guild.id, active=False)
+        return "No estaba conectado a ningún canal de voz."
     channel = player.channel
     cancel_timer(guild.id)
     await save(guild.id, active=False)
@@ -130,10 +136,13 @@ async def sleep_then_leave(guild: discord.Guild, minutes: int):
 
 async def control_player(interaction: discord.Interaction) -> wavelink.Player | None:
     """Solo quien está en el mismo canal de voz puede usar el panel."""
-    player = interaction.guild.voice_client
+    if not interaction.guild:
+        return None
+    player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore[assignment]
+    user_channel = getattr(getattr(interaction.user, "voice", None), "channel", None)
     if not player:
         text = "No estoy conectado. Usa /play."
-    elif not interaction.user.voice or interaction.user.voice.channel != player.channel:
+    elif not user_channel or user_channel != player.channel:
         text = "Entra a mi canal de voz para usar el panel."
     else:
         return player
@@ -152,18 +161,19 @@ class StationSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         player = await control_player(interaction)
-        if not player:
+        if not player or interaction.guild_id is None:
             return
         await interaction.response.defer()
         name = self.values[0]
         if not await play_station(player, name):
-            return await interaction.followup.send(
+            await interaction.followup.send(
                 f"La radio de {name} no cargó.", ephemeral=True
             )
+            return
         await save(interaction.guild_id, station=name)
         names = await all_stations(interaction.guild_id)
         if self.view_type == "stations":
-            view = StationView(name, names)
+            view = StationView(name, names)  # type: ignore[name-defined]
         else:
             view = Panel(name, player.channel, names)
         await interaction.edit_original_response(view=view)
@@ -184,6 +194,8 @@ class TimerSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         if not await control_player(interaction):
+            return
+        if not interaction.guild or interaction.guild_id is None:
             return
         minutes = int(self.values[0])
         cancel_timer(interaction.guild_id)
@@ -221,14 +233,14 @@ class Panel(discord.ui.LayoutView):
         self.add_item(box)
 
     async def on_now(self, interaction: discord.Interaction):
-        player = interaction.guild.voice_client
+        player = interaction.guild.voice_client if interaction.guild else None
         name = getattr(player, "station", None)
         text = f"Sonando: radio de {name}" if name else "No está sonando nada."
         await interaction.response.send_message(text, ephemeral=True)
 
     async def on_stop(self, interaction: discord.Interaction):
         player = await control_player(interaction)
-        if not player:
+        if not player or not interaction.guild:
             return
         await interaction.response.defer()
         await interaction.followup.send(view=notice(await leave(interaction.guild)))
@@ -239,7 +251,9 @@ async def stream_title(url: str, redirects: bool = True) -> str | None:
     timeout = aiohttp.ClientTimeout(total=10)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, headers={"Icy-MetaData": "1"}, allow_redirects=redirects) as resp:
+            async with session.get(
+                url, headers={"Icy-MetaData": "1"}, allow_redirects=redirects
+            ) as resp:
                 step = int(resp.headers.get("icy-metaint", 0))
                 if not step:
                     return None
@@ -253,7 +267,12 @@ async def stream_title(url: str, redirects: bool = True) -> str | None:
                     found = re.search(r"StreamTitle='(.*?)';", text)
                     if found and found.group(1).strip():
                         return found.group(1).strip()
-    except (aiohttp.ClientError, asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError) as e:
+    except (
+        aiohttp.ClientError,
+        asyncio.TimeoutError,
+        asyncio.IncompleteReadError,
+        ValueError,
+    ) as e:
         print("ERROR AL LEER LA CANCIÓN:", type(e).__name__)
     return None
 
@@ -262,7 +281,9 @@ async def song_details(title: str) -> dict:
     """Portada y enlace de Apple Music (búsqueda pública de iTunes)."""
     url = f"https://itunes.apple.com/search?limit=1&entity=song&term={quote(title)}"
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=8)
+        ) as session:
             async with session.get(url) as resp:
                 results = (await resp.json(content_type=None)).get("results")
                 return results[0] if results else {}
@@ -289,7 +310,9 @@ class SongView(discord.ui.LayoutView):
             box.add_item(text)
         box.add_item(discord.ui.Separator())
 
-        apple = details.get("trackViewUrl") or f"https://music.apple.com/search?term={term}"
+        apple = (
+            details.get("trackViewUrl") or f"https://music.apple.com/search?term={term}"
+        )
         links = {
             "Spotify": f"https://open.spotify.com/search/{term}",
             "YouTube Music": f"https://music.youtube.com/search?q={term}",
@@ -318,22 +341,28 @@ class SongView(discord.ui.LayoutView):
 
     async def vote(self, interaction: discord.Interaction, add: str, remove: str):
         if bot.db is None:
-            return await interaction.response.send_message(
+            await interaction.response.send_message(
                 "Los votos no están disponibles.", ephemeral=True
             )
+            return
         await interaction.response.defer(ephemeral=True)
         votes = bot.db.database["votos"]
         try:
             await votes.update_one(
                 {"_id": self.title},
-                {"$addToSet": {add: interaction.user.id},
-                 "$pull": {remove: interaction.user.id}},
+                {
+                    "$addToSet": {add: interaction.user.id},
+                    "$pull": {remove: interaction.user.id},
+                },
                 upsert=True,
             )
-            data = await votes.find_one({"_id": self.title})
+            data = await votes.find_one({"_id": self.title}) or {}
         except Exception as e:
             print("ERROR DE BASE DE DATOS:", type(e).__name__)
-            return await interaction.followup.send("No pude guardar tu voto.", ephemeral=True)
+            await interaction.followup.send(
+                "No pude guardar tu voto.", ephemeral=True
+            )
+            return
         await interaction.followup.send(
             f"Voto guardado. Me gusta: {len(data.get('likes', []))} | "
             f"No me gusta: {len(data.get('dislikes', []))}",
@@ -342,7 +371,13 @@ class SongView(discord.ui.LayoutView):
 
 
 def can_manage(interaction: discord.Interaction) -> bool:
-    return interaction.user.guild_permissions.manage_guild
+    perms = getattr(interaction.user, "guild_permissions", None)
+    return bool(perms and perms.manage_guild)
+
+
+def can_manage_roles(interaction: discord.Interaction) -> bool:
+    perms = getattr(interaction.user, "guild_permissions", None)
+    return bool(perms and perms.manage_roles)
 
 
 class NewStation(discord.ui.Modal, title="Nueva estación"):
@@ -355,9 +390,11 @@ class NewStation(discord.ui.Modal, title="Nueva estación"):
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
+        if interaction.guild_id is None:
+            return
         name = " ".join(self.nombre.value.split())
         url = self.enlace.value.strip()
-        custom = (await load(interaction.guild_id)).get("custom", {})
+        custom = dict((await load(interaction.guild_id)).get("custom", {}))
 
         error = None
         if not re.fullmatch(r"[\w '\-]{2,40}", name):
@@ -375,7 +412,8 @@ class NewStation(discord.ui.Modal, title="Nueva estación"):
             except (wavelink.LavalinkLoadException, wavelink.LavalinkException):
                 error = "No pude cargar audio desde ese enlace."
         if not error:
-            await save(interaction.guild_id, custom={**custom, name: url})
+            custom[name] = url
+            await save(interaction.guild_id, custom=custom)
         await interaction.followup.send(
             error or f"Estación **{name}** creada. Usa /station para elegirla.",
             ephemeral=True,
@@ -390,9 +428,9 @@ class DeleteSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
-        if not can_manage(interaction):
+        if not can_manage(interaction) or interaction.guild_id is None:
             return
-        custom = (await load(interaction.guild_id)).get("custom", {})
+        custom = dict((await load(interaction.guild_id)).get("custom", {}))
         custom.pop(self.values[0], None)
         await save(interaction.guild_id, custom=custom)
         await interaction.response.edit_message(
@@ -434,13 +472,14 @@ class StationView(discord.ui.LayoutView):
             await interaction.response.send_modal(NewStation())
 
     async def on_manage(self, interaction: discord.Interaction):
-        if not await self.allowed(interaction):
+        if not await self.allowed(interaction) or interaction.guild_id is None:
             return
         custom = (await load(interaction.guild_id)).get("custom", {})
         if not custom:
-            return await interaction.response.send_message(
+            await interaction.response.send_message(
                 "Todavía no hay estaciones propias.", ephemeral=True
             )
+            return
         view = discord.ui.View(timeout=300)
         view.add_item(DeleteSelect(custom))
         await interaction.response.send_message(view=view, ephemeral=True)
@@ -450,39 +489,303 @@ XP_PER_LEVEL = 100  # 1 XP por minuto escuchando
 ACCENT = (178, 99, 242)
 
 
-def draw_card(avatar_bytes: bytes, name: str, minutes: int) -> io.BytesIO:
+def draw_card(avatar_bytes: bytes, name: str, minutes: int, rank) -> io.BytesIO:
     level, xp = divmod(minutes, XP_PER_LEVEL)
     avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGB")
 
-    card = ImageOps.fit(avatar, (900, 280)).filter(ImageFilter.GaussianBlur(28))
-    card = card.convert("RGBA")
-    card.alpha_composite(Image.new("RGBA", card.size, (10, 8, 18, 170)))
+    # Fondo: degradado morado
+    gradient = Image.linear_gradient("L").resize((600, 760))
+    card = ImageOps.colorize(gradient, (60, 24, 96), (12, 10, 22)).convert("RGB")
     draw = ImageDraw.Draw(card)
 
-    mask = Image.new("L", (200, 200), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, 199, 199), fill=255)
-    draw.ellipse((34, 34, 246, 246), fill=ACCENT)
-    card.paste(ImageOps.fit(avatar, (200, 200)), (40, 40), mask)
-
-    big = ImageFont.load_default(size=40)
-    small = ImageFont.load_default(size=28)
-    white = (255, 255, 255)
-    hours = f"{minutes / 60:.1f}"
-    draw.text((860, 60), f"HORAS {hours}   NIVEL {level}", font=small, fill=white, anchor="rm")
-    while draw.textlength(name, font=big) > 420 and len(name) > 1:
-        name = name[:-1]
-    draw.text((280, 160), name, font=big, fill=white, anchor="lm")
-    draw.text((860, 162), f"{xp} / {XP_PER_LEVEL}", font=small, fill=white, anchor="rm")
-
-    draw.rounded_rectangle((280, 195, 860, 235), radius=20, fill=(60, 55, 75))
+    # Anillo de progreso alrededor del avatar
+    ring = (150, 60, 450, 360)
+    draw.arc(ring, 0, 360, fill=(58, 46, 82), width=18)
     if xp:
-        width = max(40, int(580 * xp / XP_PER_LEVEL))
-        draw.rounded_rectangle((280, 195, 280 + width, 235), radius=20, fill=ACCENT)
+        draw.arc(ring, -90, -90 + 360 * xp / XP_PER_LEVEL, fill=ACCENT, width=18)
+    mask = Image.new("L", (248, 248), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, 247, 247), fill=255)
+    card.paste(ImageOps.fit(avatar, (248, 248)), (176, 86), mask)
+
+    white, soft = (255, 255, 255), (196, 176, 224)
+    big = ImageFont.load_default(size=46)
+    medium = ImageFont.load_default(size=38)
+    small = ImageFont.load_default(size=22)
+    while draw.textlength(name, font=big) > 520 and len(name) > 1:
+        name = name[:-1]
+    draw.text((300, 425), name, font=big, fill=white, anchor="mm")
+    draw.text((300, 475), f"{xp} / {XP_PER_LEVEL} XP", font=small, fill=soft, anchor="mm")
+
+    stats = (
+        ("NIVEL", str(level)),
+        ("HORAS", f"{minutes / 60:.1f}"),
+        ("PUESTO", f"#{rank}" if rank else "-"),
+    )
+    for i, (label, value) in enumerate(stats):
+        x = 40 + i * 180
+        draw.rounded_rectangle((x, 540, x + 160, 680), radius=24, fill=(34, 26, 52))
+        draw.text((x + 80, 590), value, font=medium, fill=white, anchor="mm")
+        draw.text((x + 80, 648), label, font=small, fill=ACCENT, anchor="mm")
+    draw.text((300, 724), "KYZU RADIO", font=small, fill=soft, anchor="mm")
 
     output = io.BytesIO()
     card.save(output, "PNG")
     output.seek(0)
     return output
+
+
+PAGE_SIZE = 10
+PERIODS = {"total": "Todo el tiempo", "semana": "Esta semana", "mes": "Este mes"}
+
+
+def listeners():
+    assert bot.db is not None
+    return bot.db.database["oyentes"]
+
+
+def period_key(period: str) -> str:
+    today = dt.datetime.now(dt.timezone.utc)
+    if period == "semana":
+        year, week, _ = today.isocalendar()
+        return f"{year}-{week:02d}"
+    return f"{today.year}-{today.month:02d}"
+
+
+def period_field(period: str) -> str:
+    if period == "total":
+        return "total"
+    return f"{'semanas' if period == 'semana' else 'meses'}.{period_key(period)}"
+
+
+def minutes_of(data: dict, period: str) -> int:
+    value: object = data
+    for part in period_field(period).split("."):
+        value = value.get(part, 0) if isinstance(value, dict) else 0
+    return int(value) if isinstance(value, (int, float)) else 0
+
+
+async def leaderboard_view(guild_id: int, period: str = "total", page: int = 0):
+    field = period_field(period)
+    query = {"guild": guild_id, field: {"$gt": 0}, "privado": {"$ne": True}}
+    total = await listeners().count_documents(query)
+    pages = max(1, -(-total // PAGE_SIZE))
+    page = min(max(page, 0), pages - 1)
+    cursor = listeners().find(query).sort(field, -1)
+    rows = await cursor.skip(page * PAGE_SIZE).limit(PAGE_SIZE).to_list()
+    return Leaderboard(rows, period, page, pages)
+
+
+class Leaderboard(discord.ui.LayoutView):
+    def __init__(self, rows, period: str, page: int, pages: int):
+        super().__init__(timeout=900)
+        self.period, self.page = period, page
+
+        lines = []
+        for number, row in enumerate(rows, page * PAGE_SIZE + 1):
+            minutes = minutes_of(row, period)
+            lines.append(
+                f"`#{number}` <@{row['user']}>  `{minutes} XP`  {minutes / 60:.1f} h"
+            )
+        box = discord.ui.Container(accent_color=COLOR)
+        box.add_item(
+            discord.ui.TextDisplay(f"### Clasificación - {PERIODS[period]}")
+        )
+        box.add_item(discord.ui.Separator())
+        box.add_item(
+            discord.ui.TextDisplay("\n".join(lines) or "Todavía no hay oyentes.")
+        )
+        box.add_item(discord.ui.TextDisplay(f"-# Página {page + 1} de {pages}"))
+
+        previous = discord.ui.Button(label="<", disabled=page == 0)
+        following = discord.ui.Button(label=">", disabled=page >= pages - 1)
+        change = discord.ui.Button(
+            label=PERIODS[period], style=discord.ButtonStyle.primary
+        )
+        settings = discord.ui.Button(label="Configuración")
+        previous.callback = self.on_previous
+        following.callback = self.on_next
+        change.callback = self.on_period
+        settings.callback = self.on_settings
+        box.add_item(discord.ui.ActionRow(previous, following, change, settings))
+        self.add_item(box)
+
+    async def show(self, interaction: discord.Interaction, period: str, page: int):
+        if interaction.guild_id is None:
+            return
+        await interaction.response.defer()
+        view = await leaderboard_view(interaction.guild_id, period, page)
+        await interaction.edit_original_response(view=view)
+
+    async def on_previous(self, interaction: discord.Interaction):
+        await self.show(interaction, self.period, self.page - 1)
+
+    async def on_next(self, interaction: discord.Interaction):
+        await self.show(interaction, self.period, self.page + 1)
+
+    async def on_period(self, interaction: discord.Interaction):
+        order = list(PERIODS)
+        following = order[(order.index(self.period) + 1) % len(order)]
+        await self.show(interaction, following, 0)
+
+    async def on_settings(self, interaction: discord.Interaction):
+        if interaction.guild_id is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        view = await settings_view(interaction.guild_id, interaction.user.id)
+        await interaction.followup.send(view=view, ephemeral=True)
+
+
+async def settings_view(guild_id: int, user_id: int):
+    rewards = (await load(guild_id)).get("rewards", {})
+    data = await listeners().find_one({"_id": f"{guild_id}:{user_id}"}) or {}
+    return Settings(rewards, data.get("privado", False))
+
+
+class Settings(discord.ui.LayoutView):
+    def __init__(self, rewards: dict, private: bool):
+        super().__init__(timeout=600)
+        roles = "\n".join(
+            f"Nivel {level}: <@&{role}>"
+            for level, role in sorted(rewards.items(), key=lambda r: int(r[0]))
+        )
+        box = discord.ui.Container(accent_color=COLOR)
+        box.add_item(
+            discord.ui.TextDisplay(
+                "### Clasificación - Configuración\n"
+                f"**Roles de recompensa:** {len(rewards)}\n{roles}\n"
+                f"**Privacidad de tu perfil:** {'Privado' if private else 'Público'}"
+            )
+        )
+        reward = discord.ui.Button(label="Roles de recompensa")
+        privacy = discord.ui.Button(label="Cambiar privacidad")
+        reset = discord.ui.Button(
+            label="Restablecer", style=discord.ButtonStyle.danger
+        )
+        reward.callback = self.on_reward
+        privacy.callback = self.on_privacy
+        reset.callback = self.on_reset
+        box.add_item(discord.ui.ActionRow(reward, privacy, reset))
+        self.add_item(box)
+
+    async def on_privacy(self, interaction: discord.Interaction):
+        if interaction.guild_id is None:
+            return
+        await interaction.response.defer()
+        guild_id, user_id = interaction.guild_id, interaction.user.id
+        key = f"{guild_id}:{user_id}"
+        data = await listeners().find_one({"_id": key}) or {}
+        await listeners().update_one(
+            {"_id": key},
+            {
+                "$set": {
+                    "guild": guild_id,
+                    "user": user_id,
+                    "privado": not data.get("privado", False),
+                }
+            },
+            upsert=True,
+        )
+        await interaction.edit_original_response(
+            view=await settings_view(guild_id, user_id)
+        )
+
+    async def on_reward(self, interaction: discord.Interaction):
+        if not can_manage_roles(interaction):
+            await interaction.response.send_message(
+                "Necesitas el permiso Gestionar roles.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "Elige el nivel y el rol. Para quitar una recompensa, elige solo el nivel y pulsa Quitar.",
+            view=RewardView(),
+            ephemeral=True,
+        )
+
+    async def on_reset(self, interaction: discord.Interaction):
+        if not can_manage(interaction):
+            await interaction.response.send_message(
+                "Necesitas el permiso Gestionar servidor.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "Se borrará el XP de todo el servidor. No se puede deshacer.",
+            view=ConfirmReset(),
+            ephemeral=True,
+        )
+
+
+class RewardView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=300)
+        self.level: str | None = None
+
+    @discord.ui.select(
+        placeholder="Nivel",
+        options=[
+            discord.SelectOption(label=str(n))
+            for n in (1, 5, 10, 20, 30, 50, 75, 100)
+        ],
+    )
+    async def pick_level(
+        self, interaction: discord.Interaction, select: discord.ui.Select
+    ):
+        self.level = select.values[0]
+        await interaction.response.defer()
+
+    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Rol")
+    async def pick_role(
+        self, interaction: discord.Interaction, select: discord.ui.RoleSelect
+    ):
+        if interaction.guild_id is None or interaction.guild is None:
+            return
+        role = select.values[0]
+        user = interaction.user
+        if not can_manage_roles(interaction) or not isinstance(user, discord.Member):
+            return
+        if not self.level:
+            text = "Primero elige el nivel."
+        elif not role.is_assignable():
+            text = "No puedo dar ese rol. Pon mi rol por encima y dame Gestionar roles."
+        elif user.id != interaction.guild.owner_id and role >= user.top_role:
+            text = "Ese rol está igual o por encima del tuyo."
+        else:
+            rewards = dict((await load(interaction.guild_id)).get("rewards", {}))
+            rewards[self.level] = role.id
+            await save(interaction.guild_id, rewards=rewards)
+            text = f"Al llegar al nivel {self.level} se dará {role.mention}."
+        await interaction.response.send_message(text, ephemeral=True)
+
+    @discord.ui.button(label="Quitar")
+    async def remove(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild_id is None or not can_manage_roles(interaction):
+            return
+        rewards = dict((await load(interaction.guild_id)).get("rewards", {}))
+        if self.level is None or rewards.pop(self.level, None) is None:
+            text = "Elige un nivel que tenga recompensa."
+        else:
+            await save(interaction.guild_id, rewards=rewards)
+            text = f"Recompensa del nivel {self.level} quitada."
+        await interaction.response.send_message(text, ephemeral=True)
+
+
+class ConfirmReset(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=60)
+
+    @discord.ui.button(label="Sí, borrar todo", style=discord.ButtonStyle.danger)
+    async def confirm(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        if not can_manage(interaction) or interaction.guild_id is None:
+            return
+        await interaction.response.defer()
+        await listeners().update_many(
+            {"guild": interaction.guild_id},
+            {"$unset": {"total": "", "semanas": "", "meses": ""}},
+        )
+        await interaction.edit_original_response(
+            content="Clasificación restablecida.", view=None
+        )
 
 
 class OrakRadioBot(commands.Bot):
@@ -517,21 +820,54 @@ class OrakRadioBot(commands.Bot):
     @tasks.loop(minutes=1)
     async def count_listening(self):
         """Suma 1 minuto a quien esté escuchando con el bot."""
-        profiles = self.db.database["perfiles"]
+        if self.db is None:
+            return
         for player in list(self.voice_clients):
-            if not getattr(player, "station", None) or not player.playing:
+            channel = getattr(player, "channel", None)
+            if (
+                not channel
+                or not getattr(player, "station", None)
+                or not getattr(player, "playing", False)
+            ):
                 continue
-            for member in player.channel.members:
-                voice = member.voice
-                if member.bot or not voice or voice.self_deaf or voice.deaf:
+            for member in getattr(channel, "members", []):
+                voice = getattr(member, "voice", None)
+                if (
+                    getattr(member, "bot", False)
+                    or not voice
+                    or voice.self_deaf
+                    or voice.deaf
+                    or not isinstance(member, discord.Member)
+                ):
                     continue
                 try:
-                    await profiles.update_one(
-                        {"_id": member.id}, {"$inc": {"minutos": 1}}, upsert=True
-                    )
+                    await self.add_minute(member)
                 except Exception as e:
-                    print("ERROR DE BASE DE DATOS:", type(e).__name__)
-                    return
+                    print("ERROR AL SUMAR TIEMPO:", type(e).__name__)
+
+    async def add_minute(self, member: discord.Member):
+        guild_id = member.guild.id
+        data = await listeners().find_one_and_update(
+            {"_id": f"{guild_id}:{member.id}"},
+            {
+                "$set": {"guild": guild_id, "user": member.id},
+                "$inc": {
+                    "total": 1,
+                    f"semanas.{period_key('semana')}": 1,
+                    f"meses.{period_key('mes')}": 1,
+                },
+            },
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        total = int((data or {}).get("total", 0))
+        level = total // XP_PER_LEVEL
+        rewards = (await load(guild_id)).get("rewards", {})
+        for needed, role_id in rewards.items():
+            role = member.guild.get_role(role_id)
+            if role and level >= int(needed) and role not in member.roles:
+                if role.is_assignable():
+                    await member.add_roles(role, reason="Recompensa de Kyzu Radio")
 
     @count_listening.before_loop
     async def before_count(self):
@@ -549,18 +885,20 @@ class OrakRadioBot(commands.Bot):
             return
         for data in saved:
             channel = self.get_channel(data.get("channel_id", 0))
-            if not channel or channel.guild.voice_client:
+            guild = getattr(channel, "guild", None)
+            if not channel or not guild or guild.voice_client:
                 continue
             try:
-                player = await channel.connect(cls=wavelink.Player, self_deaf=True)
+                player = await channel.connect(cls=wavelink.Player, self_deaf=True)  # type: ignore[union-attr]
                 name = data.get("station")
-                await play_station(player, name if name in await all_stations(channel.guild.id) else "Bad Bunny")
+                stations = await all_stations(guild.id)
+                await play_station(player, name if name in stations else "Bad Bunny")
             except Exception as e:
                 print("NO SE PUDO VOLVER AL CANAL:", e)
 
     async def on_voice_state_update(self, member, before, after):
         # Si mueven o expulsan al bot, se actualiza lo guardado
-        if member.id != self.user.id or before.channel == after.channel:
+        if not self.user or member.id != self.user.id or before.channel == after.channel:
             return
         if after.channel:
             await save(member.guild.id, channel_id=after.channel.id)
@@ -594,35 +932,42 @@ bot = OrakRadioBot()
 @bot.tree.command(name="play", description="Conecta Kyzu Radio a tu canal de voz")
 @app_commands.guild_only()
 async def play(interaction: discord.Interaction):
-    if not interaction.user.voice or not interaction.user.voice.channel:
-        return await interaction.response.send_message(
+    if not interaction.guild or interaction.guild_id is None:
+        return
+    user_channel = getattr(getattr(interaction.user, "voice", None), "channel", None)
+    if not user_channel:
+        await interaction.response.send_message(
             "Entra a un canal de voz primero.", ephemeral=True
         )
+        return
     await interaction.response.defer()
 
-    channel = interaction.user.voice.channel
-    player = interaction.guild.voice_client
+    player: wavelink.Player | None = interaction.guild.voice_client  # type: ignore[assignment]
     if not player:
-        player = await channel.connect(cls=wavelink.Player, self_deaf=True)
-    elif player.channel != channel:
-        await player.move_to(channel)
+        player = await user_channel.connect(cls=wavelink.Player, self_deaf=True)
+    elif player.channel != user_channel:
+        await player.move_to(user_channel)
 
+    stations = await all_stations(interaction.guild_id)
     name = getattr(player, "station", None) or (
         await load(interaction.guild_id)
     ).get("station")
-    if name not in await all_stations(interaction.guild_id):
+    if name not in stations:
         name = random.choice(list(RADIOS))
     if not await play_station(player, name):
-        return await interaction.followup.send(f"La radio de {name} no cargó.")
-    await save(interaction.guild_id, station=name, channel_id=channel.id, active=True)
-    await interaction.followup.send(view=Panel(name, channel, await all_stations(interaction.guild_id)))
+        await interaction.followup.send(f"La radio de {name} no cargó.")
+        return
+    await save(
+        interaction.guild_id, station=name, channel_id=user_channel.id, active=True
+    )
+    await interaction.followup.send(view=Panel(name, user_channel, stations))
 
 
 @bot.tree.command(name="stop", description="Desconecta Kyzu Radio")
 @app_commands.guild_only()
 async def stop(interaction: discord.Interaction):
     player = await control_player(interaction)
-    if not player:
+    if not player or not interaction.guild:
         return
     await interaction.response.defer()
     await interaction.followup.send(view=notice(await leave(interaction.guild)))
@@ -631,25 +976,35 @@ async def stop(interaction: discord.Interaction):
 @bot.tree.command(name="song", description="Muestra la canción que está sonando")
 @app_commands.guild_only()
 async def song(interaction: discord.Interaction):
+    if not interaction.guild or interaction.guild_id is None:
+        return
     player = interaction.guild.voice_client
     station = getattr(player, "station", None)
     if not station:
-        return await interaction.response.send_message(
+        await interaction.response.send_message(
             "No está sonando nada. Usa /play.", ephemeral=True
         )
+        return
     await interaction.response.defer()
-    url = (await all_stations(interaction.guild_id)).get(station)
+    stations = await all_stations(interaction.guild_id)
+    url = stations.get(station)
     title = await stream_title(url, station in RADIOS) if url else None
     if not title:
-        return await interaction.followup.send(
-            view=notice(f"Radio {station}: la emisora no informa el nombre de la canción.")
+        await interaction.followup.send(
+            view=notice(
+                f"Radio {station}: la emisora no informa el nombre de la canción."
+            )
         )
-    await interaction.followup.send(view=SongView(title, station, await song_details(title)))
+        return
+    details = await song_details(title)
+    await interaction.followup.send(view=SongView(title, station, details))
 
 
 @bot.tree.command(name="station", description="Elige o crea estaciones")
 @app_commands.guild_only()
 async def station_command(interaction: discord.Interaction):
+    if not interaction.guild or interaction.guild_id is None:
+        return
     await interaction.response.defer()
     current = getattr(interaction.guild.voice_client, "station", None) or "Ninguna"
     names = await all_stations(interaction.guild_id)
@@ -663,7 +1018,7 @@ async def volumen(
     interaction: discord.Interaction, nivel: app_commands.Range[int, 0, 150]
 ):
     player = await control_player(interaction)
-    if not player:
+    if not player or not interaction.guild or interaction.guild_id is None:
         return
     await interaction.response.defer()
     await player.set_volume(nivel)
@@ -677,7 +1032,7 @@ async def volumen(
 async def sleeping(
     interaction: discord.Interaction, minutos: app_commands.Range[int, 0, 480]
 ):
-    if not await control_player(interaction):
+    if not await control_player(interaction) or interaction.guild_id is None:
         return
     cancel_timer(interaction.guild_id)
     if minutos:
@@ -697,21 +1052,62 @@ async def profile(
     interaction: discord.Interaction, usuario: discord.Member | None = None
 ):
     if bot.db is None:
-        return await interaction.response.send_message(
+        await interaction.response.send_message(
             "La base de datos no está configurada.", ephemeral=True
         )
+        return
+    if interaction.guild_id is None:
+        return
     await interaction.response.defer()
     user = usuario or interaction.user
+    guild_id = interaction.guild_id
     try:
-        data = await bot.db.database["perfiles"].find_one({"_id": user.id}) or {}
+        data = await listeners().find_one({"_id": f"{guild_id}:{user.id}"}) or {}
+        private = data.get("privado", False)
+        if private and user.id != interaction.user.id:
+            await interaction.followup.send("Ese perfil es privado.")
+            return
+        minutes = int(data.get("total", 0))
+        rank = None
+        if minutes and not private:
+            rank = 1 + await listeners().count_documents(
+                {
+                    "guild": guild_id,
+                    "total": {"$gt": minutes},
+                    "privado": {"$ne": True},
+                }
+            )
     except Exception as e:
         print("ERROR DE BASE DE DATOS:", type(e).__name__)
-        return await interaction.followup.send("No pude leer el perfil.")
+        await interaction.followup.send("No pude leer el perfil.")
+        return
     avatar = await user.display_avatar.replace(size=256, static_format="png").read()
     image = await asyncio.to_thread(
-        draw_card, avatar, user.display_name, data.get("minutos", 0)
+        draw_card, avatar, user.display_name, minutes, rank
     )
     await interaction.followup.send(file=discord.File(image, "perfil.png"))
+
+
+@bot.tree.command(name="leaderboard", description="Clasificación de oyentes")
+@app_commands.guild_only()
+async def leaderboard(interaction: discord.Interaction):
+    if bot.db is None:
+        await interaction.response.send_message(
+            "La base de datos no está configurada.", ephemeral=True
+        )
+        return
+    if interaction.guild_id is None:
+        return
+    await interaction.response.defer()
+    try:
+        view = await leaderboard_view(interaction.guild_id)
+    except Exception as e:
+        print("ERROR DE BASE DE DATOS:", type(e).__name__)
+        await interaction.followup.send("No pude leer la clasificación.")
+        return
+    await interaction.followup.send(
+        view=view, allowed_mentions=discord.AllowedMentions.none()
+    )
 
 
 @bot.tree.command(name="help", description="Lista de comandos de Kyzu Radio")
