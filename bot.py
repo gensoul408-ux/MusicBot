@@ -1,7 +1,10 @@
 import asyncio
 import os
 import random
+import re
+from urllib.parse import quote
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -207,6 +210,124 @@ class Panel(discord.ui.LayoutView):
         await interaction.followup.send(view=notice(await leave(interaction.guild)))
 
 
+async def stream_title(url: str) -> str | None:
+    """Lee el nombre de la canción que la radio envía dentro del audio."""
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, headers={"Icy-MetaData": "1"}) as resp:
+                step = int(resp.headers.get("icy-metaint", 0))
+                if not step:
+                    return None
+                for _ in range(3):
+                    await resp.content.readexactly(step)
+                    size = (await resp.content.readexactly(1))[0] * 16
+                    if not size:
+                        continue
+                    data = await resp.content.readexactly(size)
+                    text = data.decode("utf-8", errors="replace")
+                    found = re.search(r"StreamTitle='(.*?)';", text)
+                    if found and found.group(1).strip():
+                        return found.group(1).strip()
+    except (
+        aiohttp.ClientError,
+        asyncio.TimeoutError,
+        asyncio.IncompleteReadError,
+        ValueError,
+    ) as e:
+        print("ERROR AL LEER LA CANCIÓN:", type(e).__name__)
+    return None
+
+
+async def song_details(title: str) -> dict:
+    """Portada y enlace de Apple Music (búsqueda pública de iTunes)."""
+    url = f"https://itunes.apple.com/search?limit=1&entity=song&term={quote(title)}"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+            async with session.get(url) as resp:
+                results = (await resp.json(content_type=None)).get("results")
+                return results[0] if results else {}
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        return {}
+
+
+class SongView(discord.ui.LayoutView):
+    def __init__(self, title: str, station: str, details: dict):
+        super().__init__(timeout=900)
+        self.title = title
+        term = quote(title, safe="")
+
+        safe_title = discord.utils.escape_markdown(title)
+        text = discord.ui.TextDisplay(
+            f"### Reproduciendo ahora\n**{safe_title}**\nRadio {station}"
+        )
+        box = discord.ui.Container(accent_color=COLOR)
+        cover = details.get("artworkUrl100")
+        if cover:
+            thumb = discord.ui.Thumbnail(cover.replace("100x100", "600x600"))
+            box.add_item(discord.ui.Section(text, accessory=thumb))
+        else:
+            box.add_item(text)
+        box.add_item(discord.ui.Separator())
+
+        apple = (
+            details.get("trackViewUrl") or f"https://music.apple.com/search?term={term}"
+        )
+        links = {
+            "Spotify": f"https://open.spotify.com/search/{term}",
+            "YouTube Music": f"https://music.youtube.com/search?q={term}",
+            "Apple Music": apple,
+            "SoundCloud": f"https://soundcloud.com/search?q={term}",
+            "Deezer": f"https://www.deezer.com/search/{term}",
+        }
+        box.add_item(
+            discord.ui.ActionRow(
+                *[discord.ui.Button(label=n, url=u) for n, u in links.items()]
+            )
+        )
+
+        self.like = discord.ui.Button(label="Me gusta", style=discord.ButtonStyle.success)
+        self.dislike = discord.ui.Button(label="No me gusta")
+        self.like.callback = self.on_like
+        self.dislike.callback = self.on_dislike
+        box.add_item(discord.ui.ActionRow(self.like, self.dislike))
+        self.add_item(box)
+
+    async def on_like(self, interaction: discord.Interaction):
+        await self.vote(interaction, "likes", "dislikes")
+
+    async def on_dislike(self, interaction: discord.Interaction):
+        await self.vote(interaction, "dislikes", "likes")
+
+    async def vote(self, interaction: discord.Interaction, add: str, remove: str):
+        if bot.db is None:
+            return await interaction.response.send_message(
+                "Los votos no están disponibles.", ephemeral=True
+            )
+        await interaction.response.defer(ephemeral=True)
+        votes = bot.db.database["votos"]
+        try:
+            await votes.update_one(
+                {"_id": self.title},
+                {
+                    "$addToSet": {add: interaction.user.id},
+                    "$pull": {remove: interaction.user.id},
+                },
+                upsert=True,
+            )
+            data = await votes.find_one({"_id": self.title}) or {}
+        except Exception as e:
+            print("ERROR DE BASE DE DATOS:", type(e).__name__)
+            return await interaction.followup.send(
+                "No pude guardar tu voto.", ephemeral=True
+            )
+        await interaction.followup.send(
+            f"Voto guardado. Me gusta: {len(data.get('likes', []))} | "
+            f"No me gusta: {len(data.get('dislikes', []))}",
+            ephemeral=True,
+        )
+
+
 class OrakRadioBot(commands.Bot):
     def __init__(self):
         super().__init__(
@@ -328,6 +449,31 @@ async def stop(interaction: discord.Interaction):
         return
     await interaction.response.defer()
     await interaction.followup.send(view=notice(await leave(interaction.guild)))
+
+
+@bot.tree.command(name="song", description="Muestra la canción que está sonando")
+@app_commands.guild_only()
+async def song(interaction: discord.Interaction):
+    if not interaction.guild:
+        return
+    player = interaction.guild.voice_client
+    station = getattr(player, "station", None)
+    if not station or station not in RADIOS:
+        await interaction.response.send_message(
+            "No está sonando nada. Usa /play.", ephemeral=True
+        )
+        return
+    await interaction.response.defer()
+    title = await stream_title(RADIOS[station])
+    if not title:
+        await interaction.followup.send(
+            view=notice(
+                f"Radio {station}: la emisora no informa el nombre de la canción."
+            )
+        )
+        return
+    details = await song_details(title)
+    await interaction.followup.send(view=SongView(title, station, details))
 
 
 if __name__ == "__main__":
