@@ -2,6 +2,7 @@ import asyncio
 import datetime as dt
 import io
 import ipaddress
+import math
 import os
 import random
 import re
@@ -600,47 +601,84 @@ XP_PER_LEVEL = 100  # 1 XP por minuto escuchando
 ACCENT = (178, 99, 242)
 
 
+FRAMES = 30
+
+
 def draw_card(avatar_bytes: bytes, name: str, minutes: int, rank) -> io.BytesIO:
+    """Banner animado en GIF."""
     level, xp = divmod(minutes, XP_PER_LEVEL)
     avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGB")
+    mask = Image.new("L", (168, 168), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, 167, 167), fill=255)
+    face = ImageOps.fit(avatar, (168, 168))
 
-    # Fondo: degradado morado
-    gradient = Image.linear_gradient("L").resize((600, 760))
-    card = ImageOps.colorize(gradient, (60, 24, 96), (12, 10, 22)).convert("RGB")
-    draw = ImageDraw.Draw(card)
-
-    # Anillo de progreso alrededor del avatar
-    ring = (150, 60, 450, 360)
-    draw.arc(ring, 0, 360, fill=(58, 46, 82), width=18)
-    if xp:
-        draw.arc(ring, -90, -90 + 360 * xp / XP_PER_LEVEL, fill=ACCENT, width=18)
-    mask = Image.new("L", (248, 248), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, 247, 247), fill=255)
-    card.paste(ImageOps.fit(avatar, (248, 248)), (176, 86), mask)
-
-    white, soft = (255, 255, 255), (196, 176, 224)
-    big = ImageFont.load_default(size=46)
-    medium = ImageFont.load_default(size=38)
-    small = ImageFont.load_default(size=22)
-    while draw.textlength(name, font=big) > 520 and len(name) > 1:
+    white, soft = (255, 255, 255), (205, 188, 232)
+    big = ImageFont.load_default(size=38)
+    medium = ImageFont.load_default(size=28)
+    small = ImageFont.load_default(size=18)
+    measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    while measure.textlength(name, font=big) > 380 and len(name) > 1:
         name = name[:-1]
-    draw.text((300, 425), name, font=big, fill=white, anchor="mm")
-    draw.text((300, 475), f"{xp} / {XP_PER_LEVEL} XP", font=small, fill=soft, anchor="mm")
 
-    stats = (
-        ("NIVEL", str(level)),
-        ("HORAS", f"{minutes / 60:.1f}"),
-        ("PUESTO", f"#{rank}" if rank else "-"),
-    )
-    for i, (label, value) in enumerate(stats):
-        x = 40 + i * 180
-        draw.rounded_rectangle((x, 540, x + 160, 680), radius=24, fill=(34, 26, 52))
-        draw.text((x + 80, 590), value, font=medium, fill=white, anchor="mm")
-        draw.text((x + 80, 648), label, font=small, fill=ACCENT, anchor="mm")
-    draw.text((300, 724), "KYZU RADIO", font=small, fill=soft, anchor="mm")
+    base = ImageOps.colorize(
+        Image.linear_gradient("L").rotate(90).resize((800, 260)),
+        (44, 16, 76), (14, 11, 28),
+    ).convert("RGBA")
+    fill = max(22, int(520 * xp / XP_PER_LEVEL)) if xp else 0
+
+    frames = []
+    for frame in range(FRAMES):
+        t = frame / FRAMES
+        wave = math.sin(2 * math.pi * t)
+
+        # Luces de fondo que se mueven
+        glow = Image.new("RGBA", (200, 65), (0, 0, 0, 0))
+        pen = ImageDraw.Draw(glow)
+        pen.ellipse((100 + 25 * wave, -20, 175 + 25 * wave, 40), fill=(178, 99, 242, 120))
+        pen.ellipse((20 - 15 * wave, 30, 90 - 15 * wave, 85), fill=(90, 70, 230, 100))
+        glow = glow.filter(ImageFilter.GaussianBlur(10)).resize((800, 260))
+        card = Image.alpha_composite(base, glow)
+        draw = ImageDraw.Draw(card)
+
+        # Anillo que gira alrededor del avatar
+        draw.ellipse((30, 38, 214, 222), outline=(80, 60, 112), width=6)
+        start = 360 * t
+        draw.arc((30, 38, 214, 222), start, start + 110, fill=ACCENT, width=6)
+        draw.arc((30, 38, 214, 222), start + 180, start + 290, fill=ACCENT, width=6)
+        card.paste(face, (38, 46), mask)
+
+        draw.text((244, 62), name, font=big, fill=white, anchor="lm")
+        draw.text((244, 108), f"NIVEL {level}", font=medium, fill=ACCENT, anchor="lm")
+        details = f"{minutes / 60:.1f} horas    Puesto {'#' + str(rank) if rank else '-'}"
+        draw.text((244, 145), details, font=small, fill=soft, anchor="lm")
+
+        # Ecualizador
+        for bar in range(8):
+            height = 14 + 46 * abs(math.sin(math.pi * (t * 2 + bar * 0.23)))
+            x = 662 + bar * 14
+            draw.rounded_rectangle((x, 100 - height, x + 8, 100), radius=4, fill=ACCENT)
+
+        # Barra de progreso con brillo
+        draw.rounded_rectangle((244, 176, 764, 200), radius=12, fill=(52, 40, 76))
+        if fill:
+            bar_image = Image.new("RGBA", (fill, 24), ACCENT + (255,))
+            shine = int(-60 + (fill + 60) * t)
+            ImageDraw.Draw(bar_image).polygon(
+                [(shine, 24), (shine + 20, 0), (shine + 44, 0), (shine + 24, 24)],
+                fill=(214, 172, 255, 255),
+            )
+            shape = Image.new("L", (fill, 24), 0)
+            ImageDraw.Draw(shape).rounded_rectangle((0, 0, fill - 1, 23), radius=11, fill=255)
+            card.paste(bar_image, (244, 176), shape)
+        draw.text((764, 224), f"{xp} / {XP_PER_LEVEL} XP", font=small, fill=soft, anchor="rm")
+        draw.text((244, 224), "KYZU RADIO", font=small, fill=soft, anchor="lm")
+
+        frames.append(card.convert("RGB").quantize(colors=128))
 
     output = io.BytesIO()
-    card.save(output, "PNG")
+    frames[0].save(
+        output, "GIF", save_all=True, append_images=frames[1:], duration=70, loop=0
+    )
     output.seek(0)
     return output
 
@@ -1127,7 +1165,7 @@ async def profile(
     image = await asyncio.to_thread(
         draw_card, avatar, user.display_name, minutes, rank
     )
-    await interaction.followup.send(file=discord.File(image, "perfil.png"))
+    await interaction.followup.send(file=discord.File(image, "perfil.gif"))
 
 
 @bot.tree.command(name="leaderboard", description="Clasificación de oyentes")
