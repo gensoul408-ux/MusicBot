@@ -694,6 +694,7 @@ BANNERS = {
     "help": ((48, 14, 56), (230, 110, 220)),
     "leaderboard": ((50, 32, 8), (250, 190, 80)),
     "collection": ((58, 10, 40), (255, 110, 170)),
+    "personalizar": ((36, 18, 70), (140, 200, 255)),
 }
 
 
@@ -761,6 +762,11 @@ def draw_motif(draw, name: str, t: float, color):
             d = r if i % 2 == 0 else r / 2
             points.append((630 + d * math.cos(a), 40 + d * math.sin(a)))
         draw.polygon(points, fill=color)
+    elif name == "personalizar":
+        for i, shade in enumerate((color, (178, 99, 242), (255, 110, 170), (250, 190, 80))):
+            angle = 2 * math.pi * (t + i / 4)
+            x, y = 630 + 70 * math.cos(angle), 120 + 70 * math.sin(angle)
+            draw.ellipse((x - 26, y - 26, x + 26, y + 26), fill=shade)
     else:  # collection: corazones que suben
         for i in range(6):
             p = (t + i / 6) % 1
@@ -1342,6 +1348,64 @@ async def collection(interaction: discord.Interaction):
         interaction, Collection(interaction.user.id, songs), "collection",
         allowed_mentions=discord.AllowedMentions.none(),
     )
+
+
+MAX_IMAGE = 8 * 1024 * 1024
+
+
+@bot.tree.command(
+    name="bot-personalizar",
+    description="Cambia el nombre, logo y banner del bot en este servidor",
+)
+@app_commands.describe(
+    nombre="Nuevo nombre del bot aquí",
+    logo="Imagen PNG, JPG o GIF",
+    banner="Imagen PNG, JPG o GIF",
+    restablecer="Volver al nombre, logo y banner originales",
+)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def personalizar(
+    interaction: discord.Interaction,
+    nombre: app_commands.Range[str, 1, 32] | None = None,
+    logo: discord.Attachment | None = None,
+    banner: discord.Attachment | None = None,
+    restablecer: bool = False,
+):
+    async def reject(text: str):
+        await interaction.followup.send(text, ephemeral=True)
+
+    await interaction.response.defer(ephemeral=True)
+    if interaction.user.id != interaction.guild.owner_id:
+        return await reject("Solo el dueño del servidor puede usar este comando.")
+
+    changes = {}
+    if restablecer:
+        changes = {"nick": None, "avatar": None, "banner": None}
+    else:
+        if nombre:
+            changes["nick"] = nombre
+        for key, file in (("avatar", logo), ("banner", banner)):
+            if not file:
+                continue
+            kind = (file.content_type or "").split(";")[0]
+            if kind not in ("image/png", "image/jpeg", "image/gif"):
+                return await reject("El logo y el banner deben ser PNG, JPG o GIF.")
+            if file.size > MAX_IMAGE:
+                return await reject("Cada imagen debe pesar menos de 8 MB.")
+            changes[key] = await file.read()
+    if not changes:
+        return await reject("Elige un nombre, un logo, un banner o restablecer.")
+
+    try:
+        await interaction.guild.me.edit(**changes, reason="Pedido por el dueño")
+    except (discord.HTTPException, ValueError) as e:
+        print("ERROR AL PERSONALIZAR:", e)
+        return await reject(
+            "Discord no aceptó el cambio. Espera unos minutos o prueba otra imagen."
+        )
+    text = "Perfil restablecido." if restablecer else "Listo. El cambio es solo en este servidor."
+    await send_card(interaction, notice(text), "personalizar", ephemeral=True)
 
 
 @bot.tree.command(name="help", description="Lista de comandos de Kyzu Radio")
