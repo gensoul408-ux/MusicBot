@@ -1,5 +1,6 @@
 import asyncio
 import datetime as dt
+import functools
 import io
 import ipaddress
 import math
@@ -165,10 +166,9 @@ class StationSelect(discord.ui.Select):
         await save(interaction.guild_id, station=name)
         names = await all_stations(interaction.guild_id)
         if self.view_type == "stations":
-            view = StationView(name, names)
+            await edit_card(interaction, StationView(name, names), "station")
         else:
-            view = Panel(name, player.channel, names)
-        await interaction.edit_original_response(view=view)
+            await edit_card(interaction, Panel(name, player.channel, names), "play")
 
 
 class TimerSelect(discord.ui.Select):
@@ -233,7 +233,7 @@ class Panel(discord.ui.LayoutView):
         if not player:
             return
         await interaction.response.defer()
-        await interaction.followup.send(view=notice(await leave(interaction.guild)))
+        await send_card(interaction, notice(await leave(interaction.guild)), "stop")
 
 
 async def stream_title(url: str, redirects: bool = True) -> str | None:
@@ -349,8 +349,8 @@ class Collection(discord.ui.LayoutView):
     async def show(self, interaction: discord.Interaction, page: int):
         await interaction.response.defer()
         songs = await favorites(self.owner_id)
-        await interaction.edit_original_response(
-            view=Collection(self.owner_id, songs, page),
+        await edit_card(
+            interaction, Collection(self.owner_id, songs, page), "collection",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -683,6 +683,143 @@ def draw_card(avatar_bytes: bytes, name: str, minutes: int, rank) -> io.BytesIO:
     return output
 
 
+# Banners animados: color oscuro, color principal
+BANNERS = {
+    "play": ((30, 12, 62), (178, 99, 242)),
+    "stop": ((52, 12, 26), (242, 99, 130)),
+    "song": ((8, 40, 52), (80, 210, 220)),
+    "station": ((12, 24, 66), (99, 140, 242)),
+    "volumen": ((10, 46, 32), (90, 220, 150)),
+    "sleeping": ((8, 10, 34), (190, 180, 255)),
+    "help": ((48, 14, 56), (230, 110, 220)),
+    "leaderboard": ((50, 32, 8), (250, 190, 80)),
+    "collection": ((58, 10, 40), (255, 110, 170)),
+}
+
+
+def draw_motif(draw, name: str, t: float, color):
+    """Animación propia de cada comando, en la zona derecha."""
+    wave = math.sin(2 * math.pi * t)
+    if name == "play":
+        for i in range(9):
+            h = 20 + 110 * abs(math.sin(math.pi * (t * 2 + i * 0.21)))
+            draw.rounded_rectangle((520 + i * 26, 185 - h, 536 + i * 26, 185), 8, fill=color)
+    elif name == "stop":
+        for i in range(4):
+            p = (t + i / 4) % 1
+            r = 110 * (1 - p) + 20
+            draw.ellipse((630 - r, 120 - r, 630 + r, 120 + r), outline=color, width=int(2 + 6 * p))
+        draw.rounded_rectangle((608, 98, 652, 142), 8, fill=color)
+    elif name == "song":
+        for i in range(5):
+            x = 530 + i * 55
+            y = 130 + 45 * math.sin(2 * math.pi * (t + i * 0.2))
+            draw.ellipse((x, y, x + 24, y + 18), fill=color)
+            draw.line((x + 22, y + 9, x + 22, y - 45), fill=color, width=5)
+            draw.line((x + 22, y - 45, x + 40, y - 30), fill=color, width=6)
+    elif name == "station":
+        draw.line((630, 120, 630, 210), fill=color, width=8)
+        draw.ellipse((618, 108, 642, 132), fill=color)
+        for i in range(3):
+            r = 25 + 90 * ((t + i / 3) % 1)
+            box = (630 - r, 120 - r, 630 + r, 120 + r)
+            draw.arc(box, -40, 40, fill=color, width=6)
+            draw.arc(box, 140, 220, fill=color, width=6)
+    elif name == "volumen":
+        level = 5 + 4.4 * wave
+        for i in range(10):
+            h = 20 + i * 13
+            fill = color if i <= level else (50, 80, 66)
+            draw.rounded_rectangle((520 + i * 24, 190 - h, 535 + i * 24, 190), 6, fill=fill)
+    elif name == "sleeping":
+        draw.ellipse((590, 60, 700, 170), fill=color)
+        draw.ellipse((625, 45, 735, 155), fill=(14, 16, 44))
+        for i in range(3):
+            p = (t + i / 3) % 1
+            size = 16 + 22 * p
+            draw.text((560 - 50 * p, 160 - 120 * p), "Z", font=ImageFont.load_default(size=size), fill=color)
+        for i, (x, y) in enumerate(((480, 50), (530, 200), (750, 190), (460, 130))):
+            r = 2 + 3 * abs(math.sin(math.pi * (t + i * 0.25)))
+            draw.ellipse((x - r, y - r, x + r, y + r), fill=color)
+    elif name == "help":
+        draw.text((630, 120), "?", font=ImageFont.load_default(size=110), fill=color, anchor="mm")
+        for i in range(6):
+            angle = 2 * math.pi * (t / 6 + i / 6) * 1
+            x, y = 630 + 95 * math.cos(angle), 120 + 80 * math.sin(angle)
+            r = 7 + 4 * abs(math.sin(math.pi * (t + i / 6)))
+            draw.ellipse((x - r, y - r, x + r, y + r), fill=color)
+    elif name == "leaderboard":
+        for i, (number, height) in enumerate((("2", 80), ("1", 120), ("3", 55))):
+            x = 530 + i * 70
+            h = height + 8 * math.sin(2 * math.pi * (t + i / 3))
+            draw.rounded_rectangle((x, 200 - h, x + 60, 200), 8, fill=color)
+            draw.text((x + 30, 200 - h / 2), number, font=ImageFont.load_default(size=30), fill=(50, 32, 8), anchor="mm")
+        r = 14 + 6 * wave
+        points = []
+        for i in range(10):
+            a = math.pi * i / 5 - math.pi / 2
+            d = r if i % 2 == 0 else r / 2
+            points.append((630 + d * math.cos(a), 40 + d * math.sin(a)))
+        draw.polygon(points, fill=color)
+    else:  # collection: corazones que suben
+        for i in range(6):
+            p = (t + i / 6) % 1
+            x = 520 + (i * 47) % 230
+            y = 220 - 200 * p
+            r = 8 + 10 * math.sin(math.pi * p)
+            draw.ellipse((x - r, y - r, x, y), fill=color)
+            draw.ellipse((x, y - r, x + r, y), fill=color)
+            draw.polygon([(x - r, y - r / 2.5), (x + r, y - r / 2.5), (x, y + r)], fill=color)
+
+
+@functools.lru_cache(maxsize=None)
+def banner_bytes(name: str) -> bytes:
+    dark, color = BANNERS[name]
+    base = ImageOps.colorize(
+        Image.linear_gradient("L").rotate(90).resize((800, 240)), dark, (12, 10, 22)
+    )
+    frames = []
+    for number in range(24):
+        t = number / 24
+        card = base.copy()
+        draw = ImageDraw.Draw(card)
+        draw.text((45, 100), name.upper(), font=ImageFont.load_default(size=54), fill=(255, 255, 255), anchor="lm")
+        draw.text((48, 150), "KYZU RADIO", font=ImageFont.load_default(size=24), fill=color, anchor="lm")
+        line = 48 + 120 + 60 * math.sin(2 * math.pi * t)
+        draw.rounded_rectangle((48, 178, line, 186), 4, fill=color)
+        draw_motif(draw, name, t, color)
+        frames.append(card.quantize(colors=96))
+    output = io.BytesIO()
+    frames[0].save(output, "GIF", save_all=True, append_images=frames[1:], duration=80, loop=0)
+    return output.getvalue()
+
+
+async def banner_file(name: str) -> discord.File:
+    data = await asyncio.to_thread(banner_bytes, name)
+    return discord.File(io.BytesIO(data), f"{name}.gif")
+
+
+async def with_banner(view: discord.ui.LayoutView, name: str):
+    """Pone el banner arriba de la tarjeta y devuelve el archivo a adjuntar."""
+    box = view.children[0]
+    items = list(box.children)
+    box.clear_items()
+    box.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{name}.gif")))
+    for item in items:
+        box.add_item(item)
+    return await banner_file(name)
+
+
+async def send_card(interaction, view, name: str, **kwargs):
+    file = await with_banner(view, name)
+    await interaction.followup.send(view=view, file=file, **kwargs)
+
+
+async def edit_card(interaction, view, name: str, **kwargs):
+    file = await with_banner(view, name)
+    await interaction.edit_original_response(view=view, attachments=[file], **kwargs)
+
+
 PAGE_SIZE = 10
 PERIODS = {"total": "Todo el tiempo", "semana": "Esta semana", "mes": "Este mes"}
 
@@ -760,7 +897,7 @@ class Leaderboard(discord.ui.LayoutView):
     async def show(self, interaction: discord.Interaction, period: str, page: int):
         await interaction.response.defer()
         view = await leaderboard_view(interaction.guild_id, period, page)
-        await interaction.edit_original_response(view=view)
+        await edit_card(interaction, view, "leaderboard")
 
     async def on_previous(self, interaction: discord.Interaction):
         await self.show(interaction, self.period, self.page - 1)
@@ -1059,7 +1196,8 @@ async def play(interaction: discord.Interaction):
     if not await play_station(player, name):
         return await interaction.followup.send(f"La radio de {name} no cargó.")
     await save(interaction.guild_id, station=name, channel_id=channel.id, active=True)
-    await interaction.followup.send(view=Panel(name, channel, await all_stations(interaction.guild_id)))
+    view = Panel(name, channel, await all_stations(interaction.guild_id))
+    await send_card(interaction, view, "play")
 
 
 @bot.tree.command(name="stop", description="Desconecta Kyzu Radio")
@@ -1069,7 +1207,7 @@ async def stop(interaction: discord.Interaction):
     if not player:
         return
     await interaction.response.defer()
-    await interaction.followup.send(view=notice(await leave(interaction.guild)))
+    await send_card(interaction, notice(await leave(interaction.guild)), "stop")
 
 
 @bot.tree.command(name="song", description="Muestra la canción que está sonando")
@@ -1085,10 +1223,10 @@ async def song(interaction: discord.Interaction):
     url = (await all_stations(interaction.guild_id)).get(station)
     title = await stream_title(url, station in RADIOS) if url else None
     if not title:
-        return await interaction.followup.send(
-            view=notice(f"Radio {station}: la emisora no informa el nombre de la canción.")
-        )
-    await interaction.followup.send(view=SongView(title, station, await song_details(title)))
+        text = f"Radio {station}: la emisora no informa el nombre de la canción."
+        return await send_card(interaction, notice(text), "song")
+    view = SongView(title, station, await song_details(title))
+    await send_card(interaction, view, "song")
 
 
 @bot.tree.command(name="station", description="Elige o crea estaciones")
@@ -1097,7 +1235,7 @@ async def station_command(interaction: discord.Interaction):
     await interaction.response.defer()
     current = getattr(interaction.guild.voice_client, "station", None) or "Ninguna"
     names = await all_stations(interaction.guild_id)
-    await interaction.followup.send(view=StationView(current, names))
+    await send_card(interaction, StationView(current, names), "station")
 
 
 @bot.tree.command(name="volumen", description="Cambia el volumen (0 a 150)")
@@ -1112,7 +1250,7 @@ async def volumen(
     await interaction.response.defer()
     await player.set_volume(nivel)
     await save(interaction.guild_id, volume=nivel)
-    await interaction.followup.send(view=notice(f"Volumen ajustado a {nivel}%."))
+    await send_card(interaction, notice(f"Volumen ajustado a {nivel}%."), "volumen")
 
 
 @bot.tree.command(name="sleeping", description="Establece un temporizador de sueño")
@@ -1123,6 +1261,7 @@ async def sleeping(
 ):
     if not await control_player(interaction):
         return
+    await interaction.response.defer(ephemeral=True)
     cancel_timer(interaction.guild_id)
     if minutos:
         bot.timers[interaction.guild_id] = asyncio.create_task(
@@ -1131,7 +1270,7 @@ async def sleeping(
         text = f"Me desconectaré en {minutos} minutos."
     else:
         text = "Temporizador cancelado."
-    await interaction.response.send_message(view=notice(text), ephemeral=True)
+    await send_card(interaction, notice(text), "sleeping", ephemeral=True)
 
 
 @bot.tree.command(name="profile", description="Muestra tu perfil de oyente")
@@ -1181,8 +1320,9 @@ async def leaderboard(interaction: discord.Interaction):
     except Exception as e:
         print("ERROR DE BASE DE DATOS:", type(e).__name__)
         return await interaction.followup.send("No pude leer la clasificación.")
-    await interaction.followup.send(
-        view=view, allowed_mentions=discord.AllowedMentions.none()
+    await send_card(
+        interaction, view, "leaderboard",
+        allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
@@ -1198,15 +1338,17 @@ async def collection(interaction: discord.Interaction):
     except Exception as e:
         print("ERROR DE BASE DE DATOS:", type(e).__name__)
         return await interaction.followup.send("No pude leer tu colección.")
-    await interaction.followup.send(
-        view=Collection(interaction.user.id, songs),
+    await send_card(
+        interaction, Collection(interaction.user.id, songs), "collection",
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
 @bot.tree.command(name="help", description="Lista de comandos de Kyzu Radio")
 async def help_command(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
     embed = discord.Embed(title="Kyzu Radio", description="Comandos", colour=COLOR)
+    embed.set_image(url="attachment://help.gif")
     for command in bot.tree.get_commands():
         command_id = bot.command_ids.get(command.name)
         mention = f"</{command.name}:{command_id}>" if command_id else f"/{command.name}"
@@ -1215,7 +1357,18 @@ async def help_command(interaction: discord.Interaction):
             value=f"{mention}\nID: `{command_id or '-'}`",
             inline=False,
         )
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    links = discord.ui.View()
+    invite = discord.utils.oauth_url(
+        bot.application_id,
+        permissions=discord.Permissions(
+            view_channel=True, send_messages=True, embed_links=True,
+            attach_files=True, connect=True, speak=True,
+        ),
+    )
+    links.add_item(discord.ui.Button(label="Invitar", url=invite))
+    await interaction.followup.send(
+        embed=embed, view=links, file=await banner_file("help"), ephemeral=True
+    )
 
 
 if __name__ == "__main__":
